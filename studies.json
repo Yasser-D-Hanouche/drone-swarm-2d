@@ -1,0 +1,24 @@
+{
+  "defaults": {
+    "stage": "4_search_few_obstacles",
+    "seeds": [42, 43, 44],
+    "settings": {"run.timesteps": 204800, "run.eval_episodes": 50, "run.eval_seed": 1000000, "run.gif": false, "run.plots": false, "run.eval_freq": 0, "ppo.device": "cpu"}
+  },
+  "studies": {
+    "algorithms": {"grid": {"run.algorithm": ["PPO", "A2C", "SAC"]}},
+    "ablations": {"variants": {
+      "reference": {},
+      "no-exploration-reward": {"reward.explore_weight": 0},
+      "no-map-or-position": {"env.observe_search_map": false},
+      "no-search-formation-reward": {"reward.search_formation_weight": 0}
+    }},
+    "architectures": {"grid": {"run.architecture": ["shared", "centralized"]}},
+    "map-sizes": {"settings": {"env.map_bins": 10}, "grid": {"env.world_size": [10, 20, 30]}},
+    "transfer": {"settings": {"env.map_bins": 10, "run.eval_scenarios": {
+      "20m-same-count": {"env.world_size": 20},
+      "30m-same-count": {"env.world_size": 30},
+      "10m-more-obstacles": {"env.min_obstacles": 3, "env.max_obstacles": 5}
+    }}},
+    "smoke": {"seeds": [42], "stage": "1_known_fixed", "settings": {"run.timesteps": 32, "run.eval_episodes": 2, "env.max_steps": 8, "ppo.n_envs": 1, "ppo.n_steps": 8, "ppo.batch_size": 8, "ppo.n_epochs": 1, "sac.learning_starts": 4, "sac.buffer_size": 256, "sac.batch_size": 8, "a2c.n_steps": 4}, "grid": {"run.algorithm": ["PPO", "A2C", "SAC"]}}
+  }
+}

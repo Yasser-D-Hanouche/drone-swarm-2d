@@ -110,7 +110,9 @@ class DroneSwarm2D(gym.Env):
             lo, hi = self.cfg.edge_margin, self.cfg.world_size - self.cfg.edge_margin
             self.searchable = np.all((self.cell_centers + half > lo + 1e-6) & (self.cell_centers - half < hi - 1e-6), axis=1)
 
-        obs_dim = 15 + 2 * (self.n - 1) + self.cfg.num_rays + len(self.cell_centers)
+        self.map_width = self.cfg.map_bins or grid
+        self.pool_width = grid // self.map_width
+        obs_dim = 15 + 2 * (self.n - 1) + self.cfg.num_rays + self.map_width ** 2
         self.action_space = spaces.Box(-1.0, 1.0, shape=(self.n, 2), dtype=np.float32)
         self.observation_space = spaces.Box(-np.inf, np.inf, shape=(self.n, obs_dim), dtype=np.float32)
         self.frame_angle = np.zeros(self.n, dtype=np.float32)
@@ -308,10 +310,13 @@ class DroneSwarm2D(gym.Env):
         heading = self.headings - self.frame_angle
         if self.target_found or not c.observe_search_map:
             own_pos = np.zeros((n, 2), dtype=np.float32)
-            searched = np.zeros((n, len(self.cell_centers)), dtype=np.float32)
+            searched = np.zeros((n, self.map_width ** 2), dtype=np.float32)
         else:
             own_pos = 2.0 * self.positions / c.world_size - 1.0
-            searched = np.tile(self.searched.astype(np.float32), (n, 1))
+            coverage = self.searched.astype(np.float32)
+            if self.pool_width > 1:
+                coverage = coverage.reshape(self.map_width, self.pool_width, self.map_width, self.pool_width).mean(axis=(1, 3)).ravel()
+            searched = np.broadcast_to(coverage, (n, coverage.size))
 
         per_drone = np.concatenate(
             [

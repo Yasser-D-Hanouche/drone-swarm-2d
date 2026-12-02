@@ -7,8 +7,7 @@
 #
 # Several seeds in parallel, one job each (compare_runs.py groups them by --name):
 #   for s in 42 43 44; do sbatch cluster/train_cpu.slurm --stage 3_search --name search --seed $s --no-gif; done
-# Jobs with the same --name that start in the same second create the same run folder and the second one fails;
-# README 10.3 has a version of this loop that starts them one minute apart.
+# Study grid: sbatch --cpus-per-task=5 --array=0-8%3 cluster/train_cpu.slurm --study algorithms
 #
 # More cores: sbatch --cpus-per-task=17 cluster/train_cpu.slurm ...  (n_envs follows automatically)
 # Check the queue with `squeue -M wice -u $USER`; output goes to logs/slurm-<jobid>.out (submit from the project folder; logs/ must exist, it is kept in git with logs/.gitkeep).
@@ -30,6 +29,13 @@ module load Python/3.13.5-GCCcore-14.3.0
 source .venv/bin/activate
 export XDG_CACHE_HOME="$VSC_SCRATCH/.cache" MPLCONFIGDIR="$VSC_SCRATCH/.cache/matplotlib"
 mkdir -p "$MPLCONFIGDIR"
+
+if [[ ${1:-} == --study ]]; then
+	shift
+	index_args=()
+	if [[ -n ${SLURM_ARRAY_TASK_ID:-} ]]; then index_args=(--index "$SLURM_ARRAY_TASK_ID"); fi
+	exec python -u study.py "$@" --run "${index_args[@]}"
+fi
 
 # One core for the PPO process, one per environment process.
 # n_steps is scaled so n_envs * n_steps stays 2048 environment steps per update (as with the defaults 4 x 512),

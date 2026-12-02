@@ -48,13 +48,16 @@ def greedy_policy(env):
     return act
 
 
-def ppo_policy(model):
+def learned_policy(model):
     return lambda env: (lambda obs: model.predict(obs, deterministic=True)[0])
 
 
-def rollout(env, policy, seed):
+ppo_policy = learned_policy
+
+
+def rollout(env, policy, seed, trajectories=True):
     obs, _ = env.reset(seed=seed)
-    traj = [env.positions.copy()]
+    traj = [env.positions.copy()] if trajectories else None
     terms = dict.fromkeys(REWARD_TERMS, 0.0)
     cohesion_errors = []
     formation_errors = []
@@ -67,7 +70,8 @@ def rollout(env, policy, seed):
     while True:
         prev = env.positions.copy()
         obs, _, terminated, truncated, info = env.step(policy(obs))
-        traj.append(env.positions.copy())
+        if trajectories:
+            traj.append(env.positions.copy())
         path += float(np.linalg.norm(env.positions - prev, axis=1).mean())
         for k, v in info["reward_terms"].items():
             terms[k] += v
@@ -104,17 +108,21 @@ def rollout(env, policy, seed):
         "collision_y": cy,
     }
     row.update({f"r_{k}": v for k, v in terms.items()})
-    row["traj"] = np.asarray(traj)
-    row["obstacles"] = env.obstacles.copy()
-    row["target"] = env.target.copy()
+    if trajectories:
+        row["traj"] = np.asarray(traj)
+        row["obstacles"] = env.obstacles.copy()
+        row["target"] = env.target.copy()
     return row
 
 
-def run_episodes(cfg: Config, policy_factory, n: int, seed0: int):
+def run_episodes(cfg: Config, policy_factory, n: int, seed0: int, trajectories=True):
     env = DroneSwarm2D(cfg.env, cfg.reward)
-    env.action_space.seed(seed0)
-    policy = policy_factory(env)
-    return [rollout(env, policy, seed0 + i) for i in range(n)]
+    try:
+        env.action_space.seed(seed0)
+        policy = policy_factory(env)
+        return [rollout(env, policy, seed0 + index, trajectories) for index in range(n)]
+    finally:
+        env.close()
 
 
 def strip_traj(rows):
@@ -223,7 +231,7 @@ def plot_trajectories(results: dict, cfg: Config, path, max_episodes=12):
     plt.close(fig)
 
 
-def plot_reward_breakdown(summary, path):
+def plot_reward_breakdown(summary, path, algorithm="PPO"):
     terms_by_outcome = summary["terms_by_outcome"]
     outcomes = list(terms_by_outcome)
     x = np.arange(len(REWARD_TERMS))
@@ -235,7 +243,7 @@ def plot_reward_breakdown(summary, path):
     ax.set_xticks(x + width * (len(outcomes) - 1) / 2, REWARD_TERMS)
     ax.axhline(0, color="black", lw=0.8)
     ax.set_ylabel("mean summed reward per episode")
-    ax.set_title("Where the return comes from, by episode outcome (PPO, evaluation)")
+    ax.set_title(f"Where the return comes from, by episode outcome ({algorithm}, evaluation)")
     ax.legend(fontsize=8)
     fig.tight_layout()
     fig.savefig(path, dpi=110)
@@ -428,7 +436,7 @@ def _success_by_third(training_rows):
 def diagnose(cfg: Config, summaries: dict, training_rows: list, eval_curve: list):
     out = []
     add = lambda finding, suggestion: out.append({"finding": finding, "suggestion": suggestion})
-    ppo = summaries["PPO"]
+    ppo = summaries[cfg.run.algorithm]
     rates = ppo["outcome_rates"]
 
     env_c = cfg.env
@@ -487,7 +495,7 @@ def diagnose(cfg: Config, summaries: dict, training_rows: list, eval_curve: list
     greedy = summaries.get("Greedy")
     if greedy and ppo["success_rate"] <= greedy["success_rate"]:
         add(
-            f"PPO ({ppo['success_rate']:.0%}) does not beat the naive searcher ({greedy['success_rate']:.0%}).",
+            f"{cfg.run.algorithm} ({ppo['success_rate']:.0%}) does not beat the naive searcher ({greedy['success_rate']:.0%}).",
             "Learning is not adding value yet: train longer or fix the reward before tuning anything else.",
         )
 
@@ -502,7 +510,7 @@ def diagnose(cfg: Config, summaries: dict, training_rows: list, eval_curve: list
         elif last > mid + 0.05:
             add(f"Training success is still rising (thirds: {first:.0%} -> {mid:.0%} -> {last:.0%}).", "Increase run.timesteps; the run is likely under-trained.")
         elif last < mid - 0.1:
-            add(f"Training success dropped late (thirds: {first:.0%} -> {mid:.0%} -> {last:.0%}): unstable learning.", "Lower ppo.learning_rate or raise ppo.n_steps / ppo.batch_size.")
+            add(f"Training success dropped late (thirds: {first:.0%} -> {mid:.0%} -> {last:.0%}).", "Check this pattern across training seeds before changing the learning rate.")
 
     if not out:
         add("No obvious problem detected.", "Compare against other runs with compare_runs.py.")
@@ -543,8 +551,8 @@ def write_report(path, cfg: Config, overrides: dict, summaries: dict, diagnosis:
         phase = s["crash_phase_counts"]
         lines.append(f"| {name} | " + " | ".join(f"{phase[o]['search']} / {phase[o]['approach']}" for o in crashes) + " |")
 
-    ppo = summaries["PPO"]
-    lines += ["", "## PPO return by outcome (mean summed reward terms)", "",
+    ppo = summaries[cfg.run.algorithm]
+    lines += ["", f"## {cfg.run.algorithm} return by outcome (mean summed reward terms)", "",
               "| Outcome | Return | " + " | ".join(REWARD_TERMS) + " |", "|---|---|" + "---|" * len(REWARD_TERMS)]
     for o, terms in ppo["terms_by_outcome"].items():
         lines.append(f"| {o} | {ppo['reward_by_outcome'][o]:.1f} | " + " | ".join(f"{terms[k]:.2f}" for k in REWARD_TERMS) + " |")

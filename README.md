@@ -1,8 +1,42 @@
 # Drone Swarm 2D
 
-Three allied drones operate in a 10 × 10 m two-dimensional arena. The swarm must find a hidden target, fly to it together, and avoid walls, obstacles, and collisions with each other. One PPO policy, built with Stable-Baselines3, controls all three drones.
+Three simulated drones search a two-dimensional arena and must reach a goal without collisions. The historical baseline is a shared PPO policy in a 10 × 10 m world. The experiment runner also supports A2C, SAC, centralized control and larger arenas.
 
 Experiment history, problems, and results are in [LOG.md](LOG.md). This file describes the design.
+
+### University experiments
+
+Start with `python study.py algorithms --preview`. Preview uses only the standard library, lists every condition and seed, and does not create files, train models, or submit jobs. The default algorithm study is **9 jobs**, not one: three learners times three independent training seeds. Each requests 204,800 environment steps (1,843,200 total). This is a screening budget, not evidence of convergence.
+
+| Preset | Question |
+|---|---|
+| `smoke` | Do all three learners train, evaluate and produce outputs on a tiny budget? Not a performance comparison. |
+| `algorithms` | PPO vs A2C vs SAC at equal interaction budgets and with the same held-out layouts. |
+| `ablations` | What changes when removing exploration reward, map plus position inputs, or search formation reward, one at a time? |
+| `architectures` | One policy applied separately per drone vs one network observing and acting for the whole swarm. This also changes credit assignment from per-drone to mean swarm reward. |
+| `map-sizes` | Train separate models on 10, 20 and 30 m arenas, then evaluate on fresh layouts of their training size. |
+| `transfer` | Train only on 10 m; evaluate the **same frozen model** on fresh 10 m layouts, 20 m, 30 m, and a 10 m world with more obstacles. |
+
+Edit [studies.json](studies.json) to change seeds, budgets or factors. `variants` are named alternatives; `grid` takes their Cartesian product with each list of values and with seeds. Put linked changes in one variant instead of crossing them independently. `--file` accepts an alternative manifest; `--set` overrides settings for every job. `run.name` and `run.seed` are assigned by the study. For example, preview a longer pilot with `python study.py algorithms --set run.timesteps=2048000`. Supply the same overrides to the run and report commands.
+
+On KU Leuven wICE, from the project directory with the existing cluster environment, the following are examples for when you choose to run jobs:
+
+```bash
+python study.py algorithms --preview
+sbatch --cpus-per-task=5 --array=0-8%3 cluster/train_cpu.slurm --study algorithms
+# After the jobs finish, with the project environment active:
+python study.py algorithms --report
+```
+
+Use the indices printed by preview; `%3` caps concurrent jobs, not total credits. Confirm the account, partition and wall time in the submission script against your allocation. A study uses the manifest's worker count even on Slurm; reserve one core for the learner plus one per worker for the default subprocess backend. On an allocated compute node, `python study.py algorithms --run` runs the whole grid sequentially. Resubmitting skips completed jobs with matching config and source; failed or interrupted jobs restart from scratch. Do not intentionally submit the same index twice concurrently.
+
+Results go to `runs/studies/<preset>/`: `comparison.csv` includes seed IDs, configuration IDs, success, collisions, timeouts, final distance, returns, actual steps and training seconds; `comparison.md` and `comparison.png` summarize outcomes. `--report` includes only completed jobs matching the current manifest and source; it prints how many are missing. Historical single-run folders remain readable with `python compare_runs.py --md`.
+
+**Interpreting results:** Compare held-out success and collisions, not just return: changing the reward changes its numerical scale. Evaluation episodes test layouts; independent training seeds test learning variability. The table shows sample SD across training seeds, not a confidence interval. Three seeds are useful for screening; confirm conclusions on fresh training and layout seeds after tuning. Equal steps need not mean equal compute: SAC reuses replay data, while PPO and A2C use rollouts. Record actual steps (rollouts can overshoot), time and hardware. Keep shared settings fixed in a first pass; for a tuned comparison give each learner the same tuning budget. By default study jobs skip GIFs, per-run plots and periodic evaluation; enable them on selected runs.
+
+The larger-map presets keep sensor range, physical cell size, time limit and obstacle **count** fixed; density falls with area. With `env.map_bins=10` each input region reports the fraction of native cells searched. Thus sensor physics stays fixed but observation resolution per metre falls. To study density or time limits separately, add named variants. PPO defaults keep their original native grid. Shared controls use one row and one reward per drone; centralized controls use one joint observation/action and the mean swarm reward. Both budgets count **environment** steps. The existing `ppo.n_envs`, `ppo.net_arch`, `ppo.gamma`, `ppo.normalize_reward`, `ppo.lr_schedule` and `ppo.device` settings apply to all learners; algorithm-specific settings live under `ppo`, `a2c` and `sac`. SAC replay capacity counts agent samples, while `sac.learning_starts` counts environment transitions.
+
+Regression coverage lives in [test_experiments.py](test_experiments.py), including save/reload and prediction for every algorithm and architecture. The intended check in a configured environment is `python -m unittest -v test_experiments`.
 
 ## 1. Research question
 
@@ -13,7 +47,7 @@ How do reward design and coordinated control affect the balance between mission 
 ```mermaid
 flowchart TD
     CFG["config.py: parameters, stages, validation"] --> ENV["environment.py: DroneSwarm2D"]
-    CFG --> TR["training.py: PPO, callbacks, periodic evaluation"]
+   CFG --> TR["training.py: PPO / A2C / SAC, callbacks, periodic evaluation"]
     ENV --> VEC["swarm_vec_env.py: one row per drone"]
     VEC --> TR
     ENV --> DIAG["diagnostics.py: baselines, metrics, plots, report"]
@@ -23,7 +57,7 @@ flowchart TD
     OUT --> CMP["compare_runs.py: compare runs and seeds"]
 ```
 
-Code lives in the `drone-swarm-2d-martin-branch/` subfolder. This README sits in the parent folder.
+Run the examples from the folder containing this README.
 
 ## 3. Source files
 
@@ -32,10 +66,11 @@ Code lives in the `drone-swarm-2d-martin-branch/` subfolder. This README sits in
 | `config.py` | All tunable parameters, curriculum stages, CLI overrides, validation |
 | `environment.py` | `DroneSwarm2D`: dynamics, observation, rays, search, rewards, collisions, success |
 | `swarm_vec_env.py` | Exposes each drone as its own row so one shared policy trains on all drones |
-| `training.py` | PPO construction, vectorised environments, training monitor, periodic evaluation |
-| `diagnostics.py` | Random and Greedy policies, PPO evaluation, metrics, plots, GIFs, diagnosis, report |
+| `training.py` | Learner construction, vectorised environments, training monitor, periodic evaluation |
+| `diagnostics.py` | Random and Greedy policies, learned-policy evaluation, metrics, plots, GIFs, diagnosis, report |
 | `run_experiment.py` | Entry point: configure, train, evaluate, save artifacts into a timestamped run folder |
-| `compare_runs.py` | Summarises runs; runs sharing a name are treated as seeds |
+| `compare_runs.py` | Groups distinct seeds with matching settings and provenance; exports comparisons |
+| `study.py`, `studies.json` | Preview, execute, resume and report named experimental designs |
 | `requirements.txt` | Python dependencies |
 | `cluster/setup_gpu_venv.sh` | Builds `.venv-gpu` with a CUDA build of torch |
 | `cluster/train_cpu.slurm` | Slurm batch job for one training run on CPU cores (recommended) |
@@ -324,10 +359,9 @@ Step by step:
 3. Three seeds at once, one job each. Runs that share a `--name` are grouped as seeds by `compare_runs.py`:
 
    ```bash
-   prev=""
    for s in 42 43 44; do
-     prev=$(sbatch --parsable --cpus-per-task=17 --time=00:50:00 ${prev:+--dependency=after:${prev%%;*}+1} \
-            cluster/train_cpu.slurm --stage 4_search_few_obstacles --name s4 --seed $s --episodes 100)
+        sbatch --cpus-per-task=17 --time=00:50:00 \
+           cluster/train_cpu.slurm --stage 4_search_few_obstacles --name s4 --seed $s --episodes 100
    done
    ```
 
@@ -335,7 +369,7 @@ Step by step:
 
 5. To use 320 gradient steps per update instead of the default 80 (section 6), add `--set ppo.batch_size=192` after the script name.
 
-Run folders are named by start time to the second. Two jobs with the same `--name` that start in the same second would create the same folder, and the second one fails. The `--dependency=after:<jobid>+1` option starts each job at least one minute after the previous one has started. Jobs with different names need no chain.
+Run folders include a unique suffix, so jobs with the same name can start together.
 
 Options for `sbatch` go before the script name, for example `sbatch --cpus-per-task=17 --time=08:00:00 cluster/train_cpu.slurm ...`; `ppo.n_envs` and `ppo.n_steps` follow the core count automatically. `sbatch --test-only cluster/train_cpu.slurm ...` shows the estimated start time without submitting.
 
@@ -379,7 +413,7 @@ Example output:
   eval      success 50% at the latest periodic evaluation
 ```
 
-The script reads `runs/<folder>/sb3_log/progress.csv`, which SB3 updates after every PPO update. SB3 counts one timestep per drone, so the script divides by the number of drones to report environment steps. It uses only the standard library and needs no venv. The full console output can be followed with `tail -f slurm-<jobid>.out`. A job is cancelled with `scancel -M wice <jobid>`.
+The helper reads the SB3 progress CSV and converts sample counts to environment steps for shared or centralized policies. It uses only the standard library and also discovers study runs. The full console output can be followed with `tail -f logs/slurm-<jobid>.out`. A job is cancelled with `scancel -M wice <jobid>`.
 
 ### 10.5 GPU training (optional)
 
@@ -421,10 +455,8 @@ As a batch job on a wICE A100 instead: `sbatch cluster/train_gpu.slurm --stage 3
 - Rays do not report what they hit. Keeping other drones in the rays is supported by experiment (section 4.6); labelling each hit as drone or obstacle/wall is an untested idea for Stage 5.
 - The search frame points straight at the waypoint, also through obstacles. The remaining Stage 4 failures (about 10%) are mostly obstacle crashes during search, as for the obstacle-blind Greedy (LOG 2026-11-14.22).
 - Models trained before 2026-11-14 keep the same observation size (126) but were trained with a different frame and map, so they cannot be evaluated in the current environment.
-- No periodic checkpoints or resume after interruption.
+- No mid-training checkpoints: study resume skips completed jobs but restarts interrupted ones.
 - The policy has no memory beyond the searched map.
-- No automated unit or integration test suite.
-- Run folders are named by start time to the second; same-name jobs that start in the same second collide (section 10.3).
 - The collision penalty applies to all drones; see [LOG.md](LOG.md).
 
 ## 12. Glossary

@@ -5,15 +5,14 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from stable_baselines3 import PPO
+from stable_baselines3 import A2C, PPO, SAC
 from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.env_util import make_vec_env
 from stable_baselines3.common.logger import configure
-from stable_baselines3.common.utils import LinearSchedule
 from stable_baselines3.common.vec_env import SubprocVecEnv, VecNormalize
 
 from config import Config
-from diagnostics import ppo_policy, run_episodes, summarize
+from diagnostics import learned_policy, run_episodes, summarize
 from environment import OUTCOMES, REWARD_TERMS, DroneSwarm2D
 from swarm_vec_env import SharedPolicyVecEnv
 
@@ -23,7 +22,7 @@ class TrainingMonitor(BaseCallback):
         super().__init__()
         self.cfg = cfg
         self.console = console
-        self.n_drones = cfg.env.num_drones
+        self.n_drones = cfg.rows_per_swarm
         self.episodes: list[dict] = []
         self.eval_curve: list[dict] = []
         self._since_log = 0
@@ -70,7 +69,7 @@ class TrainingMonitor(BaseCallback):
         env = self.cfg.env
         random_env = env.start_jitter > 0 or env.random_obstacles or env.random_start or env.random_target
         n = run.periodic_eval_episodes if random_env else 1
-        s = summarize(run_episodes(self.cfg, ppo_policy(self.model), n, run.seed + 5000))
+        s = summarize(run_episodes(self.cfg, learned_policy(self.model), n, run.seed + 5000, trajectories=False))
         self.eval_curve.append({
             "timesteps": self.env_steps,
             "success_rate": s["success_rate"],
@@ -117,34 +116,45 @@ def train(cfg: Config, run_dir: Path, console: bool = True):
         seed=cfg.run.seed,
         vec_env_cls=SubprocVecEnv if p.n_envs > 1 else None,
     )
-    env = SharedPolicyVecEnv(env, cfg.env.num_drones)  # one network, trained on every drone's experience
+    if cfg.run.architecture == "shared":
+        env = SharedPolicyVecEnv(env, cfg.env.num_drones)
     if p.normalize_reward:
         # Observations stay raw, so evaluation and saved models need no normalisation statistics.
         env = VecNormalize(env, norm_obs=False, norm_reward=True, gamma=p.gamma)
-    model = PPO(
-        "MlpPolicy",
-        env,
-        learning_rate=LinearSchedule(p.learning_rate, 0.0, 1.0) if p.lr_schedule == "linear" else p.learning_rate,
-        n_steps=p.n_steps,
-        batch_size=p.batch_size,
-        n_epochs=p.n_epochs,
-        gamma=p.gamma,
-        gae_lambda=p.gae_lambda,
-        clip_range=p.clip_range,
-        ent_coef=p.ent_coef,
-        policy_kwargs={"net_arch": list(p.net_arch), "log_std_init": p.log_std_init},
-        seed=cfg.run.seed,
-        device=p.device,
-        verbose=0,
-    )
-    print(f"PPO network on device: {model.device}  (torch {torch.__version__}, CUDA build {torch.version.cuda})")
-    model.set_logger(configure(str(run_dir / "sb3_log"), _log_formats()))
-    monitor = TrainingMonitor(cfg, console=console)
-    model.learn(total_timesteps=cfg.run.timesteps * cfg.env.num_drones, callback=monitor)
-    model.save(str(run_dir / "model"))
-    if isinstance(env, VecNormalize):
-        vecnormalize_path = run_dir / "vecnormalize.pkl"
-        env.save(str(vecnormalize_path))
-        print(f"Saved VecNormalize statistics: {vecnormalize_path}")
-    env.close()
-    return model, monitor
+    logger = None
+    try:
+        algorithm = cfg.run.algorithm
+        if algorithm == "PPO":
+            settings = dict(n_steps=p.n_steps, batch_size=p.batch_size, n_epochs=p.n_epochs,
+                            gae_lambda=p.gae_lambda, clip_range=p.clip_range, ent_coef=p.ent_coef)
+            rate = p.learning_rate
+        elif algorithm == "A2C":
+            settings = dict(n_steps=cfg.a2c.n_steps, gae_lambda=cfg.a2c.gae_lambda, ent_coef=cfg.a2c.ent_coef)
+            rate = cfg.a2c.learning_rate
+        else:
+            sac = cfg.sac
+            settings = dict(buffer_size=sac.buffer_size, learning_starts=sac.learning_starts * cfg.rows_per_swarm,
+                            batch_size=sac.batch_size, train_freq=sac.train_freq, gradient_steps=sac.gradient_steps, tau=sac.tau)
+            rate = sac.learning_rate
+        policy_kwargs = {"net_arch": list(p.net_arch)}
+        if algorithm != "SAC":
+            policy_kwargs["log_std_init"] = p.log_std_init
+        learning_rate = (lambda remaining: rate * max(0.0, remaining)) if p.lr_schedule == "linear" else rate
+        model = {"PPO": PPO, "A2C": A2C, "SAC": SAC}[algorithm](
+            "MlpPolicy", env, learning_rate=learning_rate,
+            gamma=p.gamma, policy_kwargs=policy_kwargs, seed=cfg.run.seed, device=p.device, verbose=0, **settings)
+        print(f"{algorithm} network on device: {model.device} (torch {torch.__version__})")
+        logger = configure(str(run_dir / "sb3_log"), _log_formats())
+        model.set_logger(logger)
+        monitor = TrainingMonitor(cfg, console=console)
+        model.learn(total_timesteps=cfg.run.timesteps * cfg.rows_per_swarm, callback=monitor)
+        model.save(str(run_dir / "model"))
+        if isinstance(env, VecNormalize):
+            env.save(str(run_dir / "vecnormalize.pkl"))
+        return model, monitor
+    finally:
+        try:
+            if logger is not None:
+                logger.close()
+        finally:
+            env.close()

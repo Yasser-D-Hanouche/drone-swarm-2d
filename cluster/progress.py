@@ -12,20 +12,28 @@ import sys
 from pathlib import Path
 
 runs = Path(__file__).resolve().parent.parent / "runs"
-run = Path(sys.argv[1]) if len(sys.argv) > 1 else max(runs.iterdir(), key=lambda p: p.name)
+if len(sys.argv) > 1:
+    run = Path(sys.argv[1])
+else:
+    latest = max(runs.rglob("metadata.json"), key=lambda path: path.stat().st_mtime, default=None)
+    if latest is None:
+        sys.exit("No runs found.")
+    run = latest.parent
 log = run / "sb3_log" / "progress.csv"
 if not log.exists():
     sys.exit(f"{run.name}: no progress yet (training has not finished its first update)")
 
-rows = list(csv.DictReader(open(log)))
+with log.open(encoding="utf-8") as source:
+    rows = [row for row in csv.DictReader(source) if row.get("time/total_timesteps") and row.get("time/time_elapsed")]
 if not rows:
     sys.exit(f"{run.name}: no progress yet")
 cfg = json.load(open(run / "config.json"))
 last = rows[-1]
 total = cfg["run"]["timesteps"]
-steps = int(float(last["time/total_timesteps"])) // cfg["env"]["num_drones"]  # SB3 counts one step per drone
+rows_per_swarm = cfg["env"]["num_drones"] if cfg["run"].get("architecture", "shared") == "shared" else 1
+steps = int(float(last["time/total_timesteps"])) // rows_per_swarm
 elapsed = float(last["time/time_elapsed"])
-eta = (total - steps) * elapsed / max(steps, 1)
+eta = max(0, total - steps) * elapsed / max(steps, 1)
 
 evals = [r for r in rows if r.get("eval/success_rate")]
 status = json.load(open(run / "metadata.json")).get("status", "?")

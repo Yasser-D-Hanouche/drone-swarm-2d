@@ -12,19 +12,19 @@ import json
 import shutil
 import subprocess
 import sys
+from importlib.metadata import version
+from tempfile import mkdtemp
+from time import perf_counter
 from datetime import datetime
 from pathlib import Path
 
 import config as cfgmod
-from diagnostics import (
-    diagnose, greedy_policy, plot_reward_breakdown, plot_trajectories, plot_training,
-    ppo_policy, random_policy, run_episodes, save_gif, strip_traj, summarize, write_report,
-)
-from training import train
 
 
 def save_json(path, data):
-    path.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+    temporary.replace(path)
 
 
 def save_csv(path, rows):
@@ -38,7 +38,7 @@ def save_csv(path, rows):
 
 def git_commit():
     try:
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True, stderr=subprocess.DEVNULL).strip()
     except (subprocess.CalledProcessError, FileNotFoundError):
         return None
 
@@ -61,18 +61,19 @@ def hardware_info():
     }
 
 
-def make_run_dir(name):
+def make_run_dir(name, root=Path("runs")):
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
-    run_dir = Path("runs") / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{safe}"
-    run_dir.mkdir(parents=True, exist_ok=False)
-    return run_dir
+    root.mkdir(parents=True, exist_ok=True)
+    return Path(mkdtemp(prefix=f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{safe}_", dir=root))
 
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--name", help="short experiment name (run.name)")
     p.add_argument("--hypothesis", help="what you expect this run to show (run.hypothesis)")
-    p.add_argument("--timesteps", type=int, help="PPO timesteps (run.timesteps)")
+    p.add_argument("--timesteps", type=int, help="training budget in swarm environment steps")
+    p.add_argument("--algorithm", choices=["PPO", "A2C", "SAC"])
+    p.add_argument("--architecture", choices=["shared", "centralized"])
     p.add_argument("--episodes", type=int, help="final evaluation episodes (run.eval_episodes)")
     p.add_argument("--seed", type=int, help="training seed (run.seed)")
     p.add_argument("--stage", choices=list(cfgmod.STAGES), help="curriculum preset (see config.STAGES); applied before --set")
@@ -92,7 +93,7 @@ def build_config(args):
     if args.stage:
         cfgmod.apply_stage(cfg, args.stage)
     shortcuts = {"name": args.name or args.stage, "hypothesis": args.hypothesis, "timesteps": args.timesteps,
-                 "eval_episodes": args.episodes, "seed": args.seed}
+                 "eval_episodes": args.episodes, "seed": args.seed, "algorithm": args.algorithm, "architecture": args.architecture}
     overrides = [f"run.{k}={json.dumps(v)}" for k, v in shortcuts.items() if v is not None]
     cfgmod.apply_overrides(cfg, overrides + args.set)
     if args.no_gif:
@@ -106,19 +107,33 @@ def main():
     if args.list_params:
         cfgmod.print_params()
         return
-    cfg = build_config(args)
+    run_config(build_config(args))
+
+
+def run_config(cfg, root=Path("runs")):
+    from diagnostics import (
+        diagnose, greedy_policy, learned_policy, plot_reward_breakdown, plot_trajectories, plot_training,
+        random_policy, run_episodes, save_gif, strip_traj, summarize, write_report,
+    )
+    from training import train
+
+    cfgmod.validate(cfg)
+    run = cfg.run
+    algorithm = run.algorithm
     overrides = cfgmod.diff_from_default(cfg)
 
-    run_dir = make_run_dir(cfg.run.name)
+    run_dir = make_run_dir(cfg.run.name, root)
     commit = git_commit()
     save_json(run_dir / "config.json", cfg.to_dict())
     metadata = {
         "status": "running", "started_at": datetime.now().astimezone().isoformat(),
         "git_commit": commit, "python": sys.version, "command": sys.argv, "hardware": hardware_info(),
+        "source_digest": cfgmod.source_digest(),
+        "packages": {name: version(name) for name in ("stable-baselines3", "gymnasium", "numpy", "torch")},
     }
     save_json(run_dir / "metadata.json", metadata)
     for source in ("environment.py", "config.py"):
-        shutil.copy2(source, run_dir / source)
+        shutil.copy2(Path(__file__).with_name(source), run_dir / source)
 
     print(f"\nExperiment: {cfg.run.name}  ->  {run_dir.resolve()}")
     if cfg.run.hypothesis:
@@ -127,47 +142,60 @@ def main():
     print("Changes vs defaults:", json.dumps(changed) if changed else "none")
 
     try:
-        print("\n1/4 Training PPO")
+        print(f"\n1/4 Training {algorithm} ({run.architecture})")
+        started = perf_counter()
         model, monitor = train(cfg, run_dir)
+        training_seconds = perf_counter() - started
         save_csv(run_dir / "training_episodes.csv", monitor.episodes)
         save_csv(run_dir / "eval_curve.csv", monitor.eval_curve)
 
-        print("\n2/4 Evaluating PPO and baselines on identical seeds")
-        run = cfg.run
-        seed0 = run.seed + 1000
+        print(f"\n2/4 Evaluating {algorithm} and baselines on identical seeds")
+        seed0 = run.eval_seed if run.eval_seed >= 0 else run.seed + 1000
         policies = {
             "Random": random_policy,
             "Greedy": greedy_policy,
-            "PPO": ppo_policy(model),
+            algorithm: learned_policy(model),
         }
-        results = {name: run_episodes(cfg, factory, run.eval_episodes, seed0) for name, factory in policies.items()}
+        results = {name: run_episodes(cfg, factory, run.eval_episodes, seed0, trajectories=run.plots or run.gif) for name, factory in policies.items()}
         summaries = {name: summarize(rows) for name, rows in results.items()}
-        save_csv(run_dir / "episode_metrics_ppo.csv", strip_traj(results["PPO"]))
+        metrics_file = f"episode_metrics_{algorithm.lower()}.csv"
+        save_csv(run_dir / metrics_file, strip_traj(results[algorithm]))
         save_csv(run_dir / "episode_metrics_baselines.csv",
                  [{"policy": n, **r} for n in ("Random", "Greedy") for r in strip_traj(results[n])])
 
+        scenarios = {}
+        scenario_rows = []
+        for label, case in cfgmod.evaluation_cases(cfg):
+            scenarios[label] = {}
+            for name, factory in policies.items():
+                rows = run_episodes(case, factory, run.eval_episodes, seed0, trajectories=False)
+                scenarios[label][name] = summarize(rows)
+                scenario_rows.extend({"scenario": label, "policy": name, **row} for row in rows)
+        save_csv(run_dir / "episode_metrics_scenarios.csv", scenario_rows)
+
         print("\n3/4 Diagnosing")
         diagnosis = diagnose(cfg, summaries, monitor.episodes, monitor.eval_curve)
-        plot_trajectories(results, cfg, run_dir / "trajectories.png")
-        plot_reward_breakdown(summaries["PPO"], run_dir / "reward_breakdown.png")
-        plot_training(monitor.episodes, monitor.eval_curve, run.timesteps, run_dir / "training_curves.png")
+        if run.plots:
+            plot_trajectories(results, cfg, run_dir / "trajectories.png")
+            plot_reward_breakdown(summaries[algorithm], run_dir / "reward_breakdown.png", algorithm)
+            plot_training(monitor.episodes, monitor.eval_curve, monitor.env_steps, run_dir / "training_curves.png")
 
-        files = ["report.md", "results.json", "config.json", "trajectories.png", "reward_breakdown.png",
-                 "training_curves.png", "training_episodes.csv", "eval_curve.csv", "episode_metrics_ppo.csv",
-                 "episode_metrics_baselines.csv", "model.zip", "sb3_log/"]
+        files = ["report.md", "results.json"] + sorted(path.name for path in run_dir.iterdir())
         if run.gif:
             print("\n4/4 Recording GIFs")
-            ppo_rows = results["PPO"]
-            save_gif(cfg, ppo_rows[0], run_dir / "episode_first.gif", f"PPO seed {ppo_rows[0]['seed']}", policies["PPO"])
+            ppo_rows = results[algorithm]
+            save_gif(cfg, ppo_rows[0], run_dir / "episode_first.gif", f"{algorithm} seed {ppo_rows[0]['seed']}", policies[algorithm])
             files.append("episode_first.gif")
             failure = next((r for r in ppo_rows if not r["success"]), None)
             if failure is not None and failure is not ppo_rows[0]:
-                save_gif(cfg, failure, run_dir / "episode_failure.gif", f"PPO seed {failure['seed']}", policies["PPO"])
+                save_gif(cfg, failure, run_dir / "episode_failure.gif", f"{algorithm} seed {failure['seed']}", policies[algorithm])
                 files.append("episode_failure.gif")
 
         save_json(run_dir / "results.json", {
             "name": run.name, "hypothesis": run.hypothesis, "seed": run.seed, "overrides": overrides,
             "summaries": summaries, "diagnosis": diagnosis, "eval_curve": monitor.eval_curve,
+            "algorithm": algorithm, "architecture": run.architecture, "eval_seed": seed0, "scenarios": scenarios,
+            "actual_env_steps": monitor.env_steps, "training_seconds": training_seconds,
         })
         write_report(run_dir / "report.md", cfg, overrides, summaries, diagnosis, monitor.episodes, files)
         metadata.update({"status": "completed", "completed_at": datetime.now().astimezone().isoformat()})

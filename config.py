@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import json
 import math
+import hashlib
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
 
 
 @dataclass
@@ -41,6 +44,7 @@ class EnvConfig:
     # --- target search (the target is hidden from the policy until found) ---
     target_sense_range: float = 1.5    # a drone detects the target, and marks map cells searched, within this distance
     explore_cell: float = 1.0          # cell size of the searched map: (world_size / cell)^2 values in the observation
+    map_bins: int = 0                  # 0: native grid; otherwise pool searched fractions into map_bins x map_bins
     skip_targetless_cells: bool = True  # cells that cannot contain a random target (outside edge_margin) start as searched: no reward, never a waypoint
     waypoint_frame: bool = True        # while searching, the drones share a frame whose +x always points from the swarm centroid to the search waypoint; false = world axes
     observe_search_map: bool = True    # false hides the searched map and own position from the policy (zeros), leaving the waypoint as the only search guidance
@@ -103,6 +107,25 @@ class PPOConfig:
 
 
 @dataclass
+class A2CConfig:
+    learning_rate: float = 7e-4
+    n_steps: int = 5
+    gae_lambda: float = 1.0
+    ent_coef: float = 0.0
+
+
+@dataclass
+class SACConfig:
+    learning_rate: float = 3e-4
+    buffer_size: int = 100_000
+    learning_starts: int = 1_000     # environment transitions, not individual drone rows
+    batch_size: int = 256
+    train_freq: int = 1              # vector steps between updates
+    gradient_steps: int = 1
+    tau: float = 0.005
+
+
+@dataclass
 class RunConfig:
     name: str = "baseline"             # run folder suffix; runs with the same name are grouped as seeds by compare_runs.py
     hypothesis: str = ""               # one sentence: what do you expect this run to show? goes in the report
@@ -112,6 +135,11 @@ class RunConfig:
     eval_freq: int = 50_000            # periodic evaluation during training; 0 disables
     periodic_eval_episodes: int = 10
     gif: bool = True
+    algorithm: str = "PPO"
+    architecture: str = "shared"
+    eval_seed: int = -1               # -1 preserves the historical seed + 1000 convention
+    eval_scenarios: dict = field(default_factory=dict)
+    plots: bool = True
 
 
 @dataclass
@@ -120,6 +148,12 @@ class Config:
     reward: RewardConfig = field(default_factory=RewardConfig)
     ppo: PPOConfig = field(default_factory=PPOConfig)
     run: RunConfig = field(default_factory=RunConfig)
+    a2c: A2CConfig = field(default_factory=A2CConfig)
+    sac: SACConfig = field(default_factory=SACConfig)
+
+    @property
+    def rows_per_swarm(self):
+        return self.env.num_drones if self.run.architecture == "shared" else 1
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -169,7 +203,7 @@ def apply_overrides(cfg: Config, overrides: list[str]) -> Config:
         key = key.strip()
         section_name, _, name = key.partition(".")
         section = getattr(cfg, section_name, None)
-        if not sep or section is None or not hasattr(section, name):
+        if not sep or section_name not in cfg.__dataclass_fields__ or name not in section.__dataclass_fields__:
             raise ValueError(
                 f"Bad override '{item}'. Use section.name=value; see --list-params for valid names."
             )
@@ -190,11 +224,9 @@ def apply_stage(cfg: Config, stage: str) -> Config:
 def from_dict(data: dict) -> Config:
     cfg = Config()
     for section_name, values in data.items():
-        section = getattr(cfg, section_name)
-        for name, value in values.items():
-            if not hasattr(section, name):
-                raise ValueError(f"Unknown parameter '{section_name}.{name}' in config file")
-            setattr(section, name, value)
+        if section_name not in cfg.__dataclass_fields__ or not isinstance(values, dict):
+            raise ValueError(f"Invalid configuration section: {section_name}")
+        apply_overrides(cfg, [f"{section_name}.{key}={json.dumps(value)}" for key, value in values.items()])
     return cfg
 
 
@@ -211,6 +243,31 @@ def diff_from_default(cfg: Config) -> dict:
     return {k: v for k, v in flatten(cfg).items() if default[k] != v}
 
 
+def source_digest() -> str:
+    digest = hashlib.sha256()
+    for name in ("config.py", "environment.py", "swarm_vec_env.py", "training.py", "diagnostics.py", "run_experiment.py", "requirements.txt"):
+        digest.update(Path(__file__).with_name(name).read_text(encoding="utf-8").encode())
+    return digest.hexdigest()
+
+
+def evaluation_cases(cfg: Config):
+    def signature(env):
+        return env.num_drones, env.num_rays, env.map_bins or math.ceil(env.world_size / env.explore_cell)
+
+    for name, changes in cfg.run.eval_scenarios.items():
+        if not isinstance(name, str) or not name.strip() or name == "training_layout" or not isinstance(changes, dict):
+            raise ValueError(f"Invalid evaluation scenario: {name!r}")
+        if any(not key.startswith("env.") for key in changes):
+            raise ValueError(f"{name}: evaluation scenarios may override only env settings")
+        case = deepcopy(cfg)
+        case.run.eval_scenarios = {}
+        apply_overrides(case, [f"{key}={json.dumps(value)}" for key, value in changes.items()])
+        validate(case)
+        if signature(case.env) != signature(cfg.env):
+            raise ValueError(f"{name}: policy input/output size changes; keep drone count, rays and observed map width fixed")
+        yield name, case
+
+
 def print_params() -> None:
     default = Config()
     for section in fields(default):
@@ -224,6 +281,25 @@ def print_params() -> None:
 
 def validate(cfg: Config) -> None:
     e, r, p = cfg.env, cfg.reward, cfg.ppo
+    run = cfg.run
+    if run.algorithm not in ("PPO", "A2C", "SAC") or run.architecture not in ("shared", "centralized"):
+        raise ValueError("Choose PPO, A2C or SAC and shared or centralized architecture")
+    if run.seed < 0 or run.eval_seed < -1 or run.eval_freq < 0 or run.periodic_eval_episodes < 1:
+        raise ValueError("Invalid training seed, evaluation seed, frequency or episode count")
+    if e.world_size <= 0 or e.explore_cell <= 0 or e.max_steps <= 0:
+        raise ValueError("world_size, explore_cell and max_steps must be positive")
+    if e.map_bins < 0 or (e.map_bins and math.ceil(e.world_size / e.explore_cell) % e.map_bins):
+        raise ValueError("map_bins must be zero or a positive divisor of the native map width in cells")
+    if not p.net_arch or any(type(width) is not int or width < 1 for width in p.net_arch):
+        raise ValueError("ppo.net_arch must contain positive integer widths")
+    if not 0 < p.gamma <= 1:
+        raise ValueError("ppo.gamma must be in (0, 1]")
+    if run.algorithm == "A2C" and (cfg.a2c.n_steps < 1 or cfg.a2c.learning_rate <= 0 or not 0 <= cfg.a2c.gae_lambda <= 1):
+        raise ValueError("Invalid A2C rollout length, learning rate or GAE lambda")
+    if run.algorithm == "SAC":
+        sac = cfg.sac
+        if min(sac.batch_size, sac.train_freq, sac.gradient_steps) < 1 or sac.buffer_size < p.n_envs * cfg.rows_per_swarm or sac.learning_starts < 0 or sac.learning_rate <= 0 or not 0 < sac.tau <= 1:
+            raise ValueError("Invalid SAC replay, update or learning settings")
     if e.num_drones < 2:
         raise ValueError("env.num_drones must be at least 2")
     if cfg.run.timesteps <= 0 or cfg.run.eval_episodes <= 0:
@@ -234,8 +310,8 @@ def validate(cfg: Config) -> None:
         raise ValueError('ppo.device must be "auto", "cpu", "cuda" or "cuda:<index>"')
     if p.lr_schedule not in ("constant", "linear"):
         raise ValueError('ppo.lr_schedule must be "constant" or "linear"')
-    if p.batch_size > p.n_steps * p.n_envs * e.num_drones:
-        raise ValueError("ppo.batch_size must not exceed ppo.n_steps * ppo.n_envs * env.num_drones")
+    if run.algorithm == "PPO" and not (p.n_steps > 0 and p.n_epochs > 0 and 1 < p.batch_size <= p.n_steps * p.n_envs * cfg.rows_per_swarm):
+        raise ValueError("PPO needs positive rollout/epoch counts and a minibatch between 2 and the rollout sample count")
     if r.obstacle_weight > 0 and r.obstacle_margin <= 0:
         raise ValueError("reward.obstacle_weight needs reward.obstacle_margin > 0")
     if r.separation_weight > 0 and r.separation_margin <= 0:
@@ -284,3 +360,4 @@ def validate(cfg: Config) -> None:
         raise ValueError(
             "env.action_residual_scale must be between 0 and 1"
         )
+    list(evaluation_cases(cfg))
