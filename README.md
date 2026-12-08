@@ -1,8 +1,62 @@
 # Drone Swarm 2D
 
-Three simulated drones search a two-dimensional arena and must reach a goal without collisions. The historical baseline is a shared PPO policy in a 10 × 10 m world. The experiment runner also supports A2C, SAC, centralized control and larger arenas.
+Three simulated drones search a **100 × 100 m arena without waypoints**. They choose where to explore; once one detects the hidden target, all three must reach it without a collision. A shared PPO policy is the default; the runner also supports A2C, SAC and centralized control.
+
+The previous arena was 10 × 10 m. Its waypoint-guided checkpoints are incompatible with the new observations and should be retrained. Results and timings in the experiment history describe the old task, not performance on the larger map. When reusing an old JSON config, remove `env.waypoint_frame` and `reward.search_waypoint_weight`, and check its saved map size and time limit.
 
 Experiment history, problems, and results are in [LOG.md](LOG.md). This file describes the design.
+
+## What does a drone see?
+
+Each drone receives **seven distance readings**, spanning **120°** around its heading and reaching **2 m**. The first wall, circular obstacle or teammate along a ray blocks anything behind it. The reading measures how far the drone's centre can travel before its body touches that surface. These are policy inputs, not just lines painted on the replay. This is range sensing, **not an RGB camera**: a thin object between rays can be missed, and a hit does not identify what it is. Goal discovery is a separate **1.5 m proximity sensor**; it does not require the drone to face the goal.
+
+In the evaluation GIF, the left panel is the **spectator's map**, not the policy input. The right panel shows the **actual ray readings**: one row per drone, columns from right (negative angle) through straight ahead (0°) to left (positive angle). Dark means close; full range means clear. The policy also receives motion, neighbour, wall-distance and search information (section 4.6). Stage 5 does **not** pre-mark unseen obstacles on its coverage map.
+
+## Run a complete Stage 5 batch
+
+The `stage5` study trains three independent shared PPO models from scratch (seeds **42, 43, 44**, **3,000,000 requested environment steps each**). Each gets the same 50 held-out layouts for final evaluation. The 100 × 100 m world has **300–500 randomly placed obstacle circles per layout**: Stage 5 scales the old 3–5 count per 10 × 10 m by arena **area**, not side length. It keeps the physical radii, speed and sensing range fixed. Earlier stages and the fixed-count comparison studies are unchanged. No waypoint or pretrained checkpoint is needed.
+
+**Local Windows / PowerShell.** Start in the directory containing [study.py](study.py). Use a project virtual environment; the first two commands are setup for a fresh checkout with Python 3.12 installed. If you already have this project's working `.venv`, skip them.
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m unittest -v test_experiments
+.\.venv\Scripts\python.exe study.py stage5 --preview
+
+# Full batch: runs all three seeds sequentially and builds the comparison report.
+.\.venv\Scripts\python.exe study.py stage5 --run
+# Rebuild the comparison later without training:
+.\.venv\Scripts\python.exe study.py stage5 --report
+```
+
+**Optional preflight before spending compute.** This exercises training, evaluation, plots and the sensor replay on the real dense map. It writes to a separate output directory and is not a performance result.
+
+```powershell
+.\.venv\Scripts\python.exe study.py stage5 --run --index 0 --output runs\preflight --set run.timesteps=128 ppo.n_envs=1 ppo.n_steps=32 ppo.batch_size=32 ppo.n_epochs=1 run.eval_episodes=2 run.eval_freq=0 env.max_steps=80
+```
+
+**Linux / KU Leuven wICE (Slurm).** From the project root on wICE, use the CPU environment. On a fresh checkout, create it once. These bash commands submit one job per seed, with at most two running concurrently. Confirm the account in [cluster/train_cpu.slurm](cluster/train_cpu.slurm) belongs to your allocation, or pass `--account=YOUR_ACCOUNT` before the script name. Check the partition and wall time before submitting. Use a Linux checkout so the batch script has Unix line endings.
+
+```bash
+module load Python/3.13.5-GCCcore-14.3.0
+if [ ! -x .venv/bin/python ]; then python -m venv .venv; fi
+source .venv/bin/activate
+# On first setup only:
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r requirements.txt
+python -m unittest -v test_experiments
+mkdir -p logs
+python study.py stage5 --preview
+sbatch --cpus-per-task=5 --time=04:00:00 --array=0-2%2 cluster/train_cpu.slurm --study stage5
+squeue -M wice -u "$USER"
+# After all three jobs finish (with the project venv active):
+python study.py stage5 --report
+```
+
+On Linux **without Slurm**, use a local `python -m venv .venv`, activate it, install the same requirements, then run `python study.py stage5 --run`. Allow one learner core plus four environment workers for the full preset. Re-running skips completed jobs with matching source and config; an interrupted seed starts from scratch. No earlier stage is a prerequisite.
+
+**What to show the evaluators.** Open `runs/studies/stage5/comparison.md` first: compare **goal found**, **all drones succeeded**, **collision** and **timeout** across the three training seeds and the Random and Straight baselines. Then show `episode_first.gif` in a seed's run folder alongside `report.md` and `trajectories.png`. A failed replay is useful too: use the sensor panel to distinguish an obstacle the policy could see from one outside its view. The 2,000-step limit allows a diagonal crossing, not an exhaustive sweep. Report measured results; a successful animation alone is not evidence that the policy usually succeeds.
 
 ### University experiments
 
@@ -14,8 +68,9 @@ Start with `python study.py algorithms --preview`. Preview uses only the standar
 | `algorithms` | PPO vs A2C vs SAC at equal interaction budgets and with the same held-out layouts. |
 | `ablations` | What changes when removing exploration reward, map plus position inputs, or search formation reward, one at a time? |
 | `architectures` | One policy applied separately per drone vs one network observing and acting for the whole swarm. This also changes credit assignment from per-drone to mean swarm reward. |
-| `map-sizes` | Train separate models on 10, 20 and 30 m arenas, then evaluate on fresh layouts of their training size. |
-| `transfer` | Train only on 10 m; evaluate the **same frozen model** on fresh 10 m layouts, 20 m, 30 m, and a 10 m world with more obstacles. |
+| `map-sizes` | Train separate models on 10, 20, 30 and 100 m arenas, then evaluate on fresh layouts of their training size. |
+| `transfer` | Train only on 10 m; evaluate the **same frozen model** on fresh 10 m layouts, 20 m, 30 m, 100 m, and a 10 m world with more obstacles. |
+| `stage5` | Full-budget, three-seed test on the 100 m arena at fixed obstacle density, with plots and sensor replays. |
 
 Edit [studies.json](studies.json) to change seeds, budgets or factors. `variants` are named alternatives; `grid` takes their Cartesian product with each list of values and with seeds. Put linked changes in one variant instead of crossing them independently. `--file` accepts an alternative manifest; `--set` overrides settings for every job. `run.name` and `run.seed` are assigned by the study. For example, preview a longer pilot with `python study.py algorithms --set run.timesteps=2048000`. Supply the same overrides to the run and report commands.
 
@@ -34,7 +89,7 @@ Results go to `runs/studies/<preset>/`: `comparison.csv` includes seed IDs, conf
 
 **Interpreting results:** Compare held-out success and collisions, not just return: changing the reward changes its numerical scale. Evaluation episodes test layouts; independent training seeds test learning variability. The table shows sample SD across training seeds, not a confidence interval. Three seeds are useful for screening; confirm conclusions on fresh training and layout seeds after tuning. Equal steps need not mean equal compute: SAC reuses replay data, while PPO and A2C use rollouts. Record actual steps (rollouts can overshoot), time and hardware. Keep shared settings fixed in a first pass; for a tuned comparison give each learner the same tuning budget. By default study jobs skip GIFs, per-run plots and periodic evaluation; enable them on selected runs.
 
-The larger-map presets keep sensor range, physical cell size, time limit and obstacle **count** fixed; density falls with area. With `env.map_bins=10` each input region reports the fraction of native cells searched. Thus sensor physics stays fixed but observation resolution per metre falls. To study density or time limits separately, add named variants. PPO defaults keep their original native grid. Shared controls use one row and one reward per drone; centralized controls use one joint observation/action and the mean swarm reward. Both budgets count **environment** steps. The existing `ppo.n_envs`, `ppo.net_arch`, `ppo.gamma`, `ppo.normalize_reward`, `ppo.lr_schedule` and `ppo.device` settings apply to all learners; algorithm-specific settings live under `ppo`, `a2c` and `sac`. SAC replay capacity counts agent samples, while `sac.learning_starts` counts environment transitions.
+The map-size comparisons keep sensor range, physical cell size, time limit and obstacle **count** fixed; density falls with area. With the default `env.map_bins=10`, each input region reports the fraction of native cells searched. Use `env.map_bins=0` for a native-resolution input instead (this changes the network shape). Shared controls use one row and one reward per drone; centralized controls use one joint observation/action and the mean swarm reward. Both budgets count **environment** steps. The existing `ppo.n_envs`, `ppo.net_arch`, `ppo.gamma`, `ppo.normalize_reward`, `ppo.lr_schedule` and `ppo.device` settings apply to all learners; algorithm-specific settings live under `ppo`, `a2c` and `sac`. SAC replay capacity counts agent samples, while `sac.learning_starts` counts environment transitions.
 
 Regression coverage lives in [test_experiments.py](test_experiments.py), including save/reload and prediction for every algorithm and architecture. The intended check in a configured environment is `python -m unittest -v test_experiments`.
 
@@ -67,7 +122,7 @@ Run the examples from the folder containing this README.
 | `environment.py` | `DroneSwarm2D`: dynamics, observation, rays, search, rewards, collisions, success |
 | `swarm_vec_env.py` | Exposes each drone as its own row so one shared policy trains on all drones |
 | `training.py` | Learner construction, vectorised environments, training monitor, periodic evaluation |
-| `diagnostics.py` | Random and Greedy policies, learned-policy evaluation, metrics, plots, GIFs, diagnosis, report |
+| `diagnostics.py` | Random and straight-line baselines, learned-policy evaluation, metrics, plots, GIFs, diagnosis, report |
 | `run_experiment.py` | Entry point: configure, train, evaluate, save artifacts into a timestamped run folder |
 | `compare_runs.py` | Groups distinct seeds with matching settings and provenance; exports comparisons |
 | `study.py`, `studies.json` | Preview, execute, resume and report named experimental designs |
@@ -83,29 +138,19 @@ Run the examples from the folder containing this README.
 
 | Property | Value |
 |---|---|
-| Arena | Square, 10 × 10 m; walls at 0 and 10 |
+| Arena | Square, 100 × 100 m; walls at 0 and 100 |
 | Drones | 3 per swarm, radius 0.15 m |
 | Drone-drone collision | Centre distance below 0.30 m |
 | Time step | 0.1 s |
 | Speed and acceleration | Maximum 1.0 m/s and 1.0 m/s² |
-| Episode limit | 800 steps |
+| Episode limit | 2,000 steps (200 simulated seconds): enough to cross the diagonal, not to sweep the whole arena |
 | Start | Drones evenly spaced on a circle of radius `start_spread` (0.5 m) around the swarm centre |
 
 Each step the acceleration updates velocity, velocity is clipped to the maximum speed, and position is updated. This is a simple kinematic model.
 
 ### 4.2 Actions
 
-The action is a `(3, 2)` array in $[-1, 1]$: one two-component acceleration per drone, scaled by `max_accel`. Actions and observed vectors use a rotated frame whose $+x$ axis points at the current goal.
-
-| Phase | Goal | Frame |
-|---|---|---|
-| Search (target hidden) | Search waypoint (section 4.3) | One frame shared by all drones. $+x$ points from the swarm centroid to the waypoint. Updated every step. |
-| Approach (target found) | Target | One frame per drone. $+x$ points from that drone to the target. Fixed at the moment of detection. |
-
-- "Accelerate along $+x$" is correct in both phases, so the policy does not have to read a direction from its observation.
-- During search the frame is shared, so the same action moves the swarm as a body and keeps its shape. One frame per drone would make the drones converge on every waypoint.
-- During search the frame follows the waypoint. A frame fixed when the waypoint is chosen keeps pointing along the old line after the swarm passes the waypoint without searching it.
-- `env.waypoint_frame=false` uses world axes during search. PPO then ignores the waypoint (LOG 2026-11-14.10 and 2026-11-14.11).
+The action is a `(3, 2)` array in $[-1, 1]$: one two-component acceleration per drone, scaled by `max_accel`. During search, actions and observed vectors use world axes. The environment does not pick the next cell or steer the swarm. At detection, each drone switches to its own frame with $+x$ pointing toward the target; that frame stays fixed for the rest of the episode.
 
 An optional coupling blends each drone's action toward the swarm mean: $a_i' = \bar{a} + \alpha (a_i - \bar{a})$, where $\alpha$ is `env.action_residual_scale`. The default $\alpha = 1$ gives independent actions.
 
@@ -113,19 +158,16 @@ An optional coupling blends each drone's action toward the swarm mean: $a_i' = \
 
 - In the full task the target is hidden and randomised each episode.
 - A drone detects the target within `target_sense_range` (1.5 m). Once any drone detects it, the whole swarm knows its position.
-- The searched map has 10 × 10 cells of 1 m. A cell counts as searched when its centre is within about 0.79 m of a drone. That is the sensing range minus half a cell diagonal, so a fully searched map guarantees detection.
-- Cells that cannot contain the target start as searched (`env.skip_targetless_cells`). A random target lies at least `edge_margin` (1 m) from every wall, so the 36 border cells hold nothing to find. The 64 remaining cells have centres at least 1.5 m from a wall. Searching a border cell would mean flying inside the wall-penalty zone (LOG 2026-11-14.9).
-- Cells around random obstacles also start as searched (`env.skip_obstacle_cells`). A random target lies at least obstacle radius + `success_radius` + `obstacle_safe_margin` (r + 1.4 m) from each obstacle centre. A cell whose part inside the target area lies entirely within that distance of one obstacle holds nothing to find. This removes about 7 of the 64 cells per episode with 1 to 2 obstacles, and about 17 with 3 to 5. Without it the waypoint led the swarm into the obstacles (LOG 2026-11-14.21). The test is exact for one obstacle; a cell covered only jointly by two obstacles stays searchable, so a fully searched map still guarantees detection. It also means the searched map shows where the obstacles are from the first step.
-- The search waypoint is the unsearched cell nearest the swarm centroid. It is kept until that cell is searched.
-- Before detection, the observation contains the searched map and each drone's vector to the waypoint.
-- Stages 1 and 2 set the sensing range to 20 m, so the target is known from the start.
+- Coverage and exploration reward use 100 × 100 cells of 1 m. A cell counts as searched when its centre is within about 0.79 m of a drone: sensing range minus half a cell diagonal, so a fully searched map guarantees detection.
+- Cells outside the random target area (`env.skip_targetless_cells`) and cells known to be excluded by a random obstacle (`env.skip_obstacle_cells`) start marked and give no exploration reward.
+- Before detection each drone sees its position and a shared 10 × 10 summary of coverage. It gets credit for newly covered cells, not for heading in a prescribed direction.
+- Stages 1 and 2 set `env.target_known_at_reset=true`: they test approach without depending on the arena size. Stage 1 retains the short fixed route as a navigation warm-up.
 
 ### 4.4 Obstacles and walls
 
-- The full task uses 3 to 5 random circular obstacles with radii 0.5 to 0.9 m, kept `obstacle_safe_margin` away from the start drones and the target.
+- The plain config uses 3–5 random obstacles; `--stage 5_full` scales that count with area (300–500 at 100 m). Radii stay at 0.5–0.9 m and the start drones and target have clearance. Placement allows overlapping circles; counts refer to circles, not distinct connected obstacles.
 - Touching an obstacle, a wall, or another drone ends the episode as a collision.
 - Stage presets 1 to 3 disable obstacles; Stage 4 uses 1 to 2. Walls are always active.
-- The search waypoint is chosen by straight-line distance and the frame points straight at it, also through an obstacle. Steering around is left to the policy (rays and `obstacle_proximity`).
 
 ### 4.5 Success and termination
 
@@ -139,20 +181,19 @@ Each drone has 7 rays spanning 120°, reaching 2.0 m, pointing along its velocit
 
 `env.rays_see_drones=false` makes the rays ignore other drones. In formation flight about 86% of ray hits are teammates, so the switch was tested in Stage 4. Obstacle crashes fell (4 and 7 against 9 and 10 per 100 episodes), but drone collisions rose (10 and 31 against 1 and 4) and success fell (86% and 61% against 90% and 84%): the rays are also the policy's close-range sensor for its neighbours. The default stays `true` (LOG 2026-11-14.22).
 
-Each drone receives one observation row. For three drones the row has 126 values; in general $15 + 2(n-1) + \text{rays} + 100$.
+Each drone receives one observation row. By default the row has **124 values**; in general $13 + 2(n-1) + \text{rays} + \text{observed map width}^2$.
 
 | Block | Size | Content |
 |---|---|---|
 | Velocity | 2 | Normalised by maximum speed, in the frame of section 4.2 |
 | Target vector | 2 | Zero until found; scaled by world size |
-| Search waypoint vector | 2 | Zero once found; toward the waypoint cell |
 | Other drones | 4 | Relative positions, nearest first, clipped to ±3 m and divided by 3 |
 | Heading | 2 | cos and sin relative to the frame |
 | Rays | 7 | Normalised by `vision_range`; 1.0 means nothing in range |
 | Wall distances | 4 | Along the frame's +x, −x, +y, −y, divided by `vision_range` |
 | Found flag | 1 | 1 once the target is found |
 | Own position | 2 | Scaled to [−1, 1]; zero once found |
-| Searched map | 100 | 1 = searched; zero once found |
+| Searched map | 100 | Fraction of native cells marked in each region; zero once found |
 
 The policy is a feed-forward network without memory. Obstacles outside the rays are forgotten; the searched map is the only record of past search.
 
@@ -166,7 +207,6 @@ Each term is computed per drone per step. The environment reports the mean over 
 |---|---|---|---|
 | `progress` | Mean decrease in distance to the target | 2.0 | After detection |
 | `exploration` | Newly searched cells, credit shared between drones | 2.0 | Before detection |
-| `search_waypoint` | Decrease in the drone's own distance to the current waypoint | 2.0 | Before detection |
 | `target_found` | One-time bonus on first detection | 70.0 | At detection |
 | `cohesion` | Distance beyond the cohesion radius (1.0 m in both phases; `search_cohesion_radius` sets the value before detection) | 0.5 | Always |
 | `formation` | Mean error of pairwise distances against the initial triangle | 0.75 (`search_formation_weight` before detection, `formation_weight` after) | Always |
@@ -177,7 +217,7 @@ Each term is computed per drone per step. The environment reports the mean over 
 | `collision` | One-time penalty | 10.0 | On collision |
 | `success` | One-time bonus | 50.0 | On success |
 
-Formation and cohesion are shaped the same way in both phases, so the swarm reaches the target already grouped. When search let the swarm spread out, the formation penalty that started at detection was about five times the progress reward, and success after detection fell from 74% to 19% as the spread grew (LOG 2026-11-14.9). `search_waypoint` has the same form and weight as `progress`, so flying to the waypoint is rewarded like flying to the target.
+Formation and cohesion are shaped in both phases, so the swarm has an incentive to stay grouped even before detection. Exploration is paid once per newly searched native cell; several drones reaching the same cell on the same step split the credit.
 
 Current behaviour: the collision penalty applies to every drone, not only the one that crashed. See [LOG.md](LOG.md) for open items.
 
@@ -206,7 +246,7 @@ One update holds `n_steps × n_envs × num_drones` samples: 2,048 environment st
 
 - Why it changed: each gradient step has a fixed Python and PyTorch overhead that dominates the tiny [64, 64] network, so the update took about 0.83 s and was the floor of the training time. With 768 it takes about 0.28 s ([PPO_inner_workings.md](PPO_inner_workings.md)).
 - Effect: a 2M-step run trains in 10 to 22 minutes instead of 19 to 26, at about 40% fewer credits. All three Stage 3 and all three Stage 4 seeds still pass the gate (LOG 2026-11-15.4). Stage 3 is unchanged (mean 93% against 94%); Stage 4 is a few points lower (mean 85% against 89%, within the noise of 100 episodes).
-- **For the later stages it may be smart to go back to 320** (`--set ppo.batch_size=192`). The smaller steps scored slightly higher on Stage 4, and Stage 5 with 3 to 5 obstacles is likely to need every point. The price is about 8 to 15 more minutes of training per run.
+- A smaller minibatch (`--set ppo.batch_size=192`) gave slightly higher scores on the historical 10 m Stage 4. This has not been established for the new Stage 5; do not use old timings to estimate its runtime.
 
 Keep `n_envs × n_steps` at 2,048. With 1,024 an update holds about five Stage 3 episodes, and the result depended on the training seed: 33% to 88% (LOG 2026-11-14.12 and 2026-11-14.13).
 
@@ -222,13 +262,13 @@ Stages are presets in `config.STAGES`. Each stage trains from scratch; there is 
 | `2_known_random` | Random start and target | Known | None | 500k |
 | `3_search` | Exploration with a hidden target | Hidden | None | 2M |
 | `4_search_few_obstacles` | Search with 1 to 2 obstacles | Hidden | 1 to 2 | 2M |
-| `5_full` | Everything randomised | Hidden | 3 to 5 | 3M |
+| `5_full` | Hidden-goal search at fixed obstacle density | Hidden | 300–500 at 100 m | 3M |
 
 Stages 3 to 5 also set `ppo.lr_schedule=linear`.
 
 Move to the next stage only after reliable performance across several training seeds. The proposed gate is about 80% success across at least three seeds.
 
-Status on 2026-11-15 (details in [LOG.md](LOG.md), entries 2026-11-14.8 to 2026-11-15.5):
+Historical results on the **old 10 m task only** (details in [LOG.md](LOG.md), entries 2026-11-14.8 to 2026-11-15.5):
 
 | Stage | Status |
 |---|---|
@@ -270,10 +310,10 @@ Each run creates `runs/<timestamp>_<name>/`:
 | `eval_curve.csv` | Periodic evaluation during training |
 | `episode_metrics_ppo.csv`, `episode_metrics_baselines.csv` | Per-episode evaluation metrics |
 | `trajectories.png`, `reward_breakdown.png`, `training_curves.png` | Plots. With random obstacles, `trajectories.png` has one panel per episode (rows = policies, columns = the first 4 evaluation episodes, the same layout per column), each with that episode's own obstacles and target. Without them, it overlays 12 episodes per policy. |
-| `episode_first.gif`, `episode_failure.gif` | Animations of the first PPO evaluation episode and the first failed one, unless `--no-gif`. The episode is replayed from its seed and shows drones at true size, their rays (red = hit within range), the searched map (grey = no search needed, blue = searched), the waypoint (orange square) and the target (faint until found). About 1 MB each. |
+| `episode_first.gif`, `episode_failure.gif` | Replays of the learned policy showing drones at true size, their rays, coverage and the target (faint until found). Long episodes are sampled for display. Disable with `--no-gif`. |
 | `sb3_log/` | SB3 logs |
 
-Evaluation uses the same episode seeds for Random, Greedy, and PPO, so the results are comparable.
+Evaluation uses identical layout seeds for Random, Straight, and the learned policy. Straight flies east until detection and then moves the swarm centroid toward the detected target. It does not consult the searched map or avoid obstacles.
 
 ## 10. Setup
 
@@ -354,7 +394,7 @@ Step by step:
           --stage 4_search_few_obstacles --name s4 --seed 42 --episodes 100
    ```
 
-   Leave out `--no-gif` to get `episode_first.gif` and `episode_failure.gif` (about 1 minute more). `sbatch` prints the job ID; the job's console output goes to `slurm-<jobid>.out` in the project folder.
+   Leave out `--no-gif` to record the first episode and, if different, the first failure. `sbatch` prints the job ID; console output goes to `logs/slurm-<jobid>.out`.
 
 3. Three seeds at once, one job each. Runs that share a `--name` are grouped as seeds by `compare_runs.py`:
 
@@ -385,7 +425,7 @@ The Stage 4 runs used `--cpus-per-task=17`: 25% faster than 9 cores for about 1.
 
 The jobs use only about 20% of the cores they reserve (`seff <jobid>`). Each environment step costs under 1 ms; the environment processes then wait for the main process, which gathers the observations, runs the network and sends the actions back. With minibatch 768 this per-step work in the main process is the bottleneck, so more cores would not make runs faster (LOG 2026-11-15.4).
 
-Each job writes its console output to `slurm-<jobid>.out` in the project folder and its results to `runs/<timestamp>_<name>/`. The run folder is printed as `/vsc-hard-mounts/leuven-data/...`: that is the real path behind `/data/leuven/...`, which is a symbolic link to it. It is the same folder.
+Each single run writes results to `runs/<timestamp>_<name>/` and study jobs write under `runs/studies/<preset>/`. Each job writes its console output to `logs/slurm-<jobid>.out`.
 
 ### 10.4 Tracking progress
 
@@ -448,13 +488,8 @@ As a batch job on a wICE A100 instead: `sbatch cluster/train_gpu.slurm --stage 3
 
 ## 11. Known limitations
 
-- Stage 3 results rest on three seeds at 2M steps and five at 1M; other stages on one to three. Use several seeds before drawing conclusions.
-- Stage 2 does not reproduce its earlier 100% on the current code: two of three seeds end with the swarm hovering just outside the success radius (LOG 2026-11-14.15).
-- About 5% of Stage 3 episodes end in a drone collision, most of them during the final approach to the target.
-- Stage 4 rests on three seeds. Stage 5 has not been run with the current settings.
+- Success rates from the previous 10 m task do not establish performance on 100 m. Use several training seeds and compare discovery, success and collisions on held-out layouts. The larger area makes discovery harder even for a policy that avoids collisions.
 - Rays do not report what they hit. Keeping other drones in the rays is supported by experiment (section 4.6); labelling each hit as drone or obstacle/wall is an untested idea for Stage 5.
-- The search frame points straight at the waypoint, also through obstacles. The remaining Stage 4 failures (about 10%) are mostly obstacle crashes during search, as for the obstacle-blind Greedy (LOG 2026-11-14.22).
-- Models trained before 2026-11-14 keep the same observation size (126) but were trained with a different frame and map, so they cannot be evaluated in the current environment.
 - No mid-training checkpoints: study resume skips completed jobs but restarts interrupted ones.
 - The policy has no memory beyond the searched map.
 - The collision penalty applies to all drones; see [LOG.md](LOG.md).
@@ -468,7 +503,6 @@ As a batch job on a wICE A100 instead: `sbatch cluster/train_gpu.slurm --stage 3
 - **Terminated vs truncated:** terminated means success or collision; truncated means the time limit was reached.
 - **Deterministic evaluation:** the policy uses its mean action with no sampling noise.
 - **Searched map:** a grid of cells marked once a drone has covered them. Cells that cannot contain the target start as marked.
-- **Waypoint:** the unsearched map cell nearest the swarm centroid; the swarm's current search goal.
-- **Frame:** the rotated axes used for observed vectors and actions. $+x$ points at the current goal: the waypoint during search (one shared frame), the target after detection (one frame per drone). See section 4.2.
+- **Frame:** the axes used for observed vectors and actions: world axes during search, then per-drone axes fixed at detection. See section 4.2.
 - **Found rate:** share of episodes in which the target is detected.
 - **Conversion:** share of the episodes with the target found that end in success.

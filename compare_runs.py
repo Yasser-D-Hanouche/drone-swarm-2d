@@ -52,6 +52,7 @@ def comparison_rows(groups):
                     "architecture": first.get("architecture", "shared"), "scenario": scenario, "policy": policy,
                     "training_seeds": len(runs), "seeds": ",".join(str(run["seed"]) for run in runs),
                     "success_pct": mean(success), "seed_sd_pct": stdev(success) if len(success) > 1 else None,
+                    "found_pct": mean(100 * value["found_rate"] for value in stats) if all("found_rate" in v for v in stats) else None,
                     "collision_pct": mean(100 * value["collision_rate"] for value in stats),
                     "timeout_pct": mean(100 * value["outcome_rates"]["timeout"] for value in stats),
                     "mean_return": mean(value["mean_reward"] for value in stats),
@@ -66,7 +67,7 @@ def write_comparison(groups, root=None, plots=False):
     rows = list(comparison_rows(groups))
     if not rows:
         return
-    keys = ["experiment", "config_id", "scenario", "policy", "training_seeds", "success_pct", "seed_sd_pct", "collision_pct", "timeout_pct"]
+    keys = ["experiment", "config_id", "scenario", "policy", "training_seeds", "found_pct", "success_pct", "seed_sd_pct", "collision_pct", "timeout_pct"]
     def format_cell(value):
         return "n/a" if value is None else f"{value:.1f}" if isinstance(value, float) else str(value)
     lines = ["| " + " | ".join(keys) + " |", "|" + "---|" * len(keys)]

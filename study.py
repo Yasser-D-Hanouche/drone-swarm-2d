@@ -91,7 +91,9 @@ def main():
         if args.index is not None and index != args.index:
             continue
         key = json.dumps(cfg.to_dict(), sort_keys=True)
-        print(f"[{index}] {cfg.run.name} seed={cfg.run.seed} steps={cfg.run.timesteps:,} {'completed' if key in matches else 'pending'}")
+        low, high = cfg.env.obstacle_count_range if cfg.env.random_obstacles else (len(cfg.env.obstacles),) * 2
+        print(f"[{index}] {cfg.run.name} seed={cfg.run.seed} steps={cfg.run.timesteps:,} "
+              f"arena={cfg.env.world_size:g}m square obstacles={low}-{high} {'completed' if key in matches else 'pending'}")
         if args.run and key not in matches:
             from run_experiment import run_config
             run_config(cfg, root)

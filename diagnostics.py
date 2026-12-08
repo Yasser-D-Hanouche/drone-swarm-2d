@@ -10,7 +10,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation, PillowWriter
 from matplotlib.collections import LineCollection
-from matplotlib.patches import Circle, Rectangle
+from matplotlib.patches import Circle
 
 from config import Config
 from environment import OUTCOMES, REWARD_TERMS, DroneSwarm2D, draw_scene
@@ -29,20 +29,14 @@ def random_policy(env):
     return lambda obs: env.action_space.sample()
 
 
-def greedy_policy(env):
-    # Obstacle-blind searcher: fly to the nearest unsearched cell until the target is found, then to the target.
+def straight_policy(env):
+    """Obstacle-blind baseline: fly east until detection, then move the centroid to the target."""
     def act(obs):
-        centroid = env.positions.mean(axis=0)
         if env.target_found:
-            goal = env.target
-        elif not env.searched.all():
-            cells = env.cell_centers[~env.searched]
-            goal = cells[np.linalg.norm(cells - centroid, axis=1).argmin()]
+            offset = env.target - env.positions.mean(axis=0)
+            desired = offset * min(1.0, env.cfg.max_speed / max(np.linalg.norm(offset), 1e-8))
         else:
-            goal = centroid
-        to_goal = goal + (env.positions - centroid) - env.positions
-        dist = np.linalg.norm(to_goal, axis=1, keepdims=True)
-        desired = to_goal / np.maximum(dist, 1e-8) * np.minimum(env.cfg.max_speed, dist)
+            desired = np.array([env.cfg.max_speed, 0.0])
         return np.clip(env.to_frame((desired - env.velocities) / (env.cfg.max_accel * env.cfg.dt)), -1.0, 1.0)
 
     return act
@@ -300,7 +294,7 @@ def plot_training(training_rows, eval_curve, total, path):
 
 
 def record_episode(cfg: Config, policy_factory, seed):
-    """Replay one episode and record, per step, what the GIF draws: positions, rays, searched map, waypoint, found flag.
+    """Replay one episode and record positions, rays, searched map and found flag.
 
     The environment and the deterministic evaluation policies are reproducible from the episode seed, so the replay is
     the same episode as the evaluated one (save_gif checks the positions). Ray ends mark where the drone centre would
@@ -310,20 +304,20 @@ def record_episode(cfg: Config, policy_factory, seed):
     env.action_space.seed(seed)
     policy = policy_factory(env)
     obs, _ = env.reset(seed=seed)
-    start_searched = env.searched.copy()
+    excluded = ~env.searchable_now
     frames = []
 
     def snapshot():
-        dist = env._raycast() * cfg.env.vision_range  # (n, rays) in metres
+        dist = obs[:, env.ray_slice] * cfg.env.vision_range  # exactly the readings passed to the policy, in metres
         angles = env.headings[:, None] + env.ray_offsets[None, :]
         ends = env.positions[:, None, :] + dist[..., None] * np.stack([np.cos(angles), np.sin(angles)], axis=-1)
         frames.append({
             "pos": env.positions.copy(),
+            "ray_metres": dist,
             "ray_start": np.repeat(env.positions[:, None, :], len(env.ray_offsets), axis=1).reshape(-1, 2),
             "ray_end": ends.reshape(-1, 2),
             "ray_hit": (dist < cfg.env.vision_range - 1e-6).ravel(),
             "searched": env.searched.copy(),
-            "waypoint": None if env.search_goal_idx is None else env.cell_centers[env.search_goal_idx].copy(),
             "found": env.target_found,
         })
 
@@ -333,20 +327,34 @@ def record_episode(cfg: Config, policy_factory, seed):
         snapshot()
         if terminated or truncated:
             break
-    return {"frames": frames, "start_searched": start_searched, "obstacles": env.obstacles.copy(),
-            "target": env.target.copy(), "cell_centers": env.cell_centers, "outcome": info["termination"]}
+    return {"frames": frames, "excluded": excluded, "obstacles": env.obstacles.copy(),
+            "target": env.target.copy(), "ray_degrees": np.rad2deg(env.ray_offsets), "outcome": info["termination"]}
 
 
 def save_gif(cfg: Config, row, path, title, policy_factory, fps=15, stride=2, hold=12):
-    """Animate one evaluated episode: drones at true size, their rays, the searched map, the waypoint and the target."""
+    """Animate one evaluated episode: drones at true size, their rays, the searched map and the target."""
     ep = record_episode(cfg, policy_factory, row["seed"])
     traj = np.stack([f["pos"] for f in ep["frames"]])
     if traj.shape != row["traj"].shape or not np.allclose(traj, row["traj"], atol=1e-5):
         print(f"Warning: replay of seed {row['seed']} differs from the evaluated episode; the GIF shows the replay.")
     c = cfg.env
+    # Pillow buffers all rendered frames. Sample long episodes rather than buffering thousands of images.
+    stride = max(stride, math.ceil(len(traj) / 240))
     frames = list(range(0, len(traj), stride)) + [len(traj) - 1] * hold
-    fig, ax = plt.subplots(figsize=(6.4, 6.9))
+    fig, (ax, sensors) = plt.subplots(1, 2, figsize=(9.2, 5.3), gridspec_kw={"width_ratios": [1.5, 1]})
     draw_scene(ax, c, ep["obstacles"], None)
+    ax.set_title(f"World view | {len(ep['obstacles'])} obstacles", fontsize=10)
+    ax.set_xlabel("x (m)")
+    ax.set_ylabel("y (m)")
+    initial = ep["frames"][0]["ray_metres"]
+    heat = sensors.imshow(initial, cmap="magma", vmin=0, vmax=c.vision_range, interpolation="nearest")
+    sensors.set_title("Vision received by the policy", fontsize=10)
+    sensors.set_yticks(range(c.num_drones), labels=[f"Drone {d + 1}" for d in range(c.num_drones)])
+    tick = np.unique(np.linspace(0, c.num_rays - 1, min(c.num_rays, 7), dtype=int))
+    sensors.set_xticks(tick, labels=[f"{ep['ray_degrees'][i]:.0f}" for i in tick])
+    sensors.set_xlabel("Ray angle from heading (degrees)")
+    fig.colorbar(heat, ax=sensors, orientation="horizontal", fraction=0.05, pad=0.18,
+                 label="Clearance (m); full range = clear")
 
     # Searched map: grey = needs no search from the start (along the walls, around obstacles), blue = searched by the drones.
     grid = int(np.ceil(c.world_size / c.explore_cell))
@@ -354,15 +362,12 @@ def save_gif(cfg: Config, row, path, title, policy_factory, fps=15, stride=2, ho
 
     def map_image(searched):
         img = np.zeros((len(searched), 4), dtype=np.float32)
-        img[ep["start_searched"]] = (0.6, 0.6, 0.6, 0.25)
-        img[searched & ~ep["start_searched"]] = (0.35, 0.6, 0.95, 0.25)
+        img[ep["excluded"]] = (0.6, 0.6, 0.6, 0.25)
+        img[searched & ~ep["excluded"]] = (0.35, 0.6, 0.95, 0.25)
         return img.reshape(grid, grid, 4).transpose(1, 0, 2)  # cells are indexed [x, y]; imshow wants [row = y, col = x]
 
     searched_img = ax.imshow(map_image(ep["frames"][0]["searched"]), origin="lower", extent=extent, zorder=0,
                              interpolation="nearest")
-    waypoint = Rectangle((0, 0), c.explore_cell, c.explore_cell, fill=False, edgecolor="darkorange", lw=2, zorder=3,
-                         visible=False)
-    ax.add_patch(waypoint)
     target_zone = Circle(ep["target"], c.success_radius, color="green", alpha=0.08, zorder=1)
     ax.add_patch(target_zone)
     target_star = ax.scatter(*ep["target"], color="green", marker="*", s=150, alpha=0.3, zorder=2)
@@ -374,18 +379,16 @@ def save_gif(cfg: Config, row, path, title, policy_factory, fps=15, stride=2, ho
     bodies = [Circle(traj[0, d], c.drone_radius, color=colors[d], zorder=6) for d in range(n)]
     for body in bodies:
         ax.add_patch(body)
-    heading = ax.set_title("", fontsize=10)
-    fig.text(0.5, 0.01, "rays: red = hits something within range, grey = clear | orange square = search waypoint\n"
+    heading = fig.suptitle("")
+    fig.text(0.5, 0.01, "rays: red = hits something within range, grey = clear\n"
              "grey cells = no search needed | blue cells = searched | star = target (faint until found)",
              ha="center", fontsize=7.5)
 
     def update(k):
         f = frames[k]
         fr = ep["frames"][f]
+        heat.set_data(fr["ray_metres"])
         searched_img.set_data(map_image(fr["searched"]))
-        if fr["waypoint"] is not None:
-            waypoint.set_xy(fr["waypoint"] - c.explore_cell / 2)
-        waypoint.set_visible(fr["waypoint"] is not None)
         alpha = 1.0 if fr["found"] else 0.3
         target_star.set_alpha(alpha)
         target_zone.set_alpha(0.25 if fr["found"] else 0.08)
@@ -399,7 +402,7 @@ def save_gif(cfg: Config, row, path, title, policy_factory, fps=15, stride=2, ho
         heading.set_text(f"{title} | step {f} | {phase}" + (f" | {ep['outcome'].upper()}" if end else ""))
         return []
 
-    fig.subplots_adjust(bottom=0.1)
+    fig.subplots_adjust(left=0.08, right=0.98, bottom=0.17, top=0.85, wspace=0.32)
     anim = FuncAnimation(fig, update, frames=len(frames), blit=False)
     anim.save(str(path), writer=PillowWriter(fps=fps), dpi=90)
     plt.close(fig)
@@ -449,14 +452,13 @@ def diagnose(cfg: Config, summaries: dict, training_rows: list, eval_curve: list
 
     if ppo["found_rate"] < 0.7:
         add(
-            f"The target is found in only {ppo['found_rate']:.0%} of episodes (mean searched area {ppo['mean_searched_fraction']:.0%}): "
-            "the swarm is not searching systematically.",
-            "Raise reward.explore_weight, raise env.max_steps, enlarge env.target_sense_range, or allow a wider swarm (env.cohesion_radius) so it covers more ground.",
+            f"The target is found in only {ppo['found_rate']:.0%} of episodes (mean searched area {ppo['mean_searched_fraction']:.1%}).",
+            "Check the paths and episode lengths: early collisions and a short search horizon can both limit coverage.",
         )
 
     if ppo["success_rate"] >= 0.9:
         add("The policy solves the task reliably.", "Make the task harder (more jitter, obstacles) or reduce timesteps to find the minimum budget.")
-    else:
+    elif ppo["found_rate"] == 1:
         failures = {o: rates[o] for o in OUTCOMES if o != "success"}
         main, rate = max(failures.items(), key=lambda kv: kv[1])
         if main in _CRASH_ADVICE and rate >= 0.3:
@@ -486,16 +488,16 @@ def diagnose(cfg: Config, summaries: dict, training_rows: list, eval_curve: list
         )
 
     terms = ppo["mean_terms"]
-    if abs(terms["cohesion"]) > abs(terms["progress"]):
+    if ppo["found_rate"] > 0 and abs(terms["cohesion"]) > abs(terms["progress"]):
         add(
             f"Cohesion penalty ({terms['cohesion']:.1f}) outweighs progress reward ({terms['progress']:.1f}) per episode.",
             "Lower reward.cohesion_weight, or raise reward.progress_weight.",
         )
 
-    greedy = summaries.get("Greedy")
-    if greedy and ppo["success_rate"] <= greedy["success_rate"]:
+    straight = summaries.get("Straight")
+    if straight and ppo["success_rate"] <= straight["success_rate"]:
         add(
-            f"{cfg.run.algorithm} ({ppo['success_rate']:.0%}) does not beat the naive searcher ({greedy['success_rate']:.0%}).",
+            f"{cfg.run.algorithm} ({ppo['success_rate']:.0%}) does not beat the straight-line baseline ({straight['success_rate']:.0%}).",
             "Learning is not adding value yet: train longer or fix the reward before tuning anything else.",
         )
 
@@ -527,6 +529,11 @@ def write_report(path, cfg: Config, overrides: dict, summaries: dict, diagnosis:
              f"- Seed: {cfg.run.seed} | timesteps: {cfg.run.timesteps:,} | eval episodes: {cfg.run.eval_episodes}"]
     if cfg.run.hypothesis:
         lines.append(f"- Hypothesis: {cfg.run.hypothesis}")
+    env = cfg.env
+    counts = env.obstacle_count_range if env.random_obstacles else (len(env.obstacles),) * 2
+    lines += [f"- Arena: {env.world_size:g} x {env.world_size:g} m | obstacles: {counts[0]}-{counts[1]} | limit: {env.max_steps} steps",
+              f"- Sensors per drone: {env.num_rays} rays over {env.vision_angle:g} degrees, {env.vision_range:g} m range. "
+              f"Goal: {'known at reset' if env.target_known_at_reset else f'shared proximity detection at {env.target_sense_range:g} m'}."]
     lines += ["", "## Changes vs defaults", ""]
     changed = {k: v for k, v in overrides.items() if not k.startswith("run.")}
     lines += [f"- `{k} = {v}`" for k, v in changed.items()] or ["- none (defaults)"]

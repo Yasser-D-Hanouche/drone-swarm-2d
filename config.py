@@ -19,13 +19,13 @@ from pathlib import Path
 @dataclass
 class EnvConfig:
     # --- world and physics (units: metres, seconds) ---
-    world_size: float = 10.0           # square arena, walls at 0 and world_size
+    world_size: float = 100.0          # square arena, walls at 0 and world_size
     drone_radius: float = 0.15         # two drones collide when centres are closer than 2 * drone_radius
     dt: float = 0.1                    # seconds per step
     max_speed: float = 1.0
     max_accel: float = 1.0
     action_residual_scale: float = 1.0
-    max_steps: int = 800               # episode time limit (steps); searching needs far more than flying to a known target
+    max_steps: int = 2000              # 200 simulated seconds; enough to cross the default arena diagonally
     num_drones: int = 3
 
     # --- start and target ---
@@ -42,13 +42,13 @@ class EnvConfig:
     search_cohesion_radius: float = 1.0  # same limit while the target is still hidden; above cohesion_radius lets the swarm spread out to search
 
     # --- target search (the target is hidden from the policy until found) ---
-    target_sense_range: float = 1.5    # a drone detects the target, and marks map cells searched, within this distance
-    explore_cell: float = 1.0          # cell size of the searched map: (world_size / cell)^2 values in the observation
-    map_bins: int = 0                  # 0: native grid; otherwise pool searched fractions into map_bins x map_bins
-    skip_targetless_cells: bool = True  # cells that cannot contain a random target (outside edge_margin) start as searched: no reward, never a waypoint
-    waypoint_frame: bool = True        # while searching, the drones share a frame whose +x always points from the swarm centroid to the search waypoint; false = world axes
-    observe_search_map: bool = True    # false hides the searched map and own position from the policy (zeros), leaving the waypoint as the only search guidance
-    skip_obstacle_cells: bool = True   # cells that random obstacles keep free of the target (obstacle_safe_margin) start as searched: never a waypoint inside or beside an obstacle
+    target_known_at_reset: bool = False  # navigation-only curriculum stages skip discovery
+    target_sense_range: float = 1.5    # metres; unchanged by arena size
+    explore_cell: float = 1.0          # physical side length of a searched cell
+    map_bins: int = 10                 # 0: native grid; otherwise pool searched fractions into map_bins x map_bins
+    skip_targetless_cells: bool = True  # cells outside the random target area start as searched and give no reward
+    observe_search_map: bool = True    # false hides the searched map and own position from the policy
+    skip_obstacle_cells: bool = True   # cells excluded by random obstacle placement start as searched
 
     # --- obstacle vision (rays point along each drone's velocity) ---
     num_rays: int = 7
@@ -60,17 +60,22 @@ class EnvConfig:
     random_obstacles: bool = True      # new random obstacles every episode; false = use the fixed list below
     min_obstacles: int = 3             # set min=max=0 for an obstacle-free world
     max_obstacles: int = 5
+    scale_obstacles_with_area: bool = False  # if true, min/max are counts per 10 x 10 m of arena
     min_obstacle_radius: float = 0.5
     max_obstacle_radius: float = 0.9
     obstacle_safe_margin: float = 0.6  # random obstacles keep this much free space around the start drones and the target
     obstacles: list = field(default_factory=lambda: [[3.0, 3.0, 0.7], [5.0, 5.5, 0.9], [7.0, 3.5, 0.6]])  # [x, y, radius]; random_obstacles=false only
 
+    @property
+    def obstacle_count_range(self):
+        scale = (self.world_size / 10.0) ** 2 if self.scale_obstacles_with_area else 1.0
+        return math.ceil(self.min_obstacles * scale), math.ceil(self.max_obstacles * scale)
+
 
 @dataclass
 class RewardConfig:
     # Per-step terms; the success/collision terms are paid once because the episode ends.
-    target_found_bonus: float = 70.0   # + once, on first detection; above the exploration a full map can yield (about 67)
-    search_waypoint_weight: float = 2.0   # + weight * decrease in the drone's own distance to the search waypoint (only until found); same scale as progress_weight
+    target_found_bonus: float = 70.0   # + once, on first detection
     search_formation_weight: float = 0.75  # - weight * formation error per step while searching; 0 lets the swarm break formation before detection
 
     wall_weight: float = 3.0
@@ -163,7 +168,7 @@ class Config:
 # Move to the next stage once the current one reaches ~80% success over several seeds.
 # run.timesteps are rough starting budgets: adjust them from eval_curve.csv / training_curves.png.
 _NO_OBSTACLES = {"env.min_obstacles": 0, "env.max_obstacles": 0}
-_KNOWN_TARGET = {"env.target_sense_range": 20.0}  # larger than the world: the target is found at step 0
+_KNOWN_TARGET = {"env.target_known_at_reset": True}
 _SEARCH_TRAINING = {"ppo.lr_schedule": "linear"}  # search stages: a constant learning rate left the outcome to the seed (33% to 88%)
 STAGES: dict[str, dict] = {
     "1_known_fixed": {  # one fixed layout, target known, no obstacles: proves the setup works at all
@@ -179,7 +184,10 @@ STAGES: dict[str, dict] = {
     "4_search_few_obstacles": {  # search plus 1-2 random obstacles
         **_SEARCH_TRAINING, "env.min_obstacles": 1, "env.max_obstacles": 2, "run.timesteps": 2_000_000,  # Stage 3 needed 2M; obstacles add to it
     },
-    "5_full": {**_SEARCH_TRAINING, "run.timesteps": 3_000_000},  # defaults: hidden target, 3-5 random obstacles, everything random
+    "5_full": {
+        **_SEARCH_TRAINING, "run.timesteps": 3_000_000,
+        "env.scale_obstacles_with_area": True, "env.skip_obstacle_cells": False,
+    },
 }
 
 

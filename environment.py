@@ -7,13 +7,13 @@ import matplotlib
 
 matplotlib.use("Agg")
 from matplotlib.patches import Circle, Rectangle
+from matplotlib.collections import PatchCollection
 
 from config import EnvConfig, RewardConfig
 
 REWARD_TERMS = [
     "progress",
     "exploration",
-    "search_waypoint",
     "cohesion",
     "formation",
     "separation",
@@ -50,8 +50,9 @@ def draw_scene(ax, cfg: EnvConfig, obstacles=None, target=None):
         ax.add_patch(Circle(target, cfg.success_radius, color="green", alpha=0.25, zorder=1))
         ax.scatter(*target, color="green", marker="*", s=150, zorder=2)
     obs_list = cfg.obstacles if obstacles is None else obstacles
-    for ox, oy, radius in obs_list:
-        ax.add_patch(Circle((ox, oy), radius, color="red", alpha=0.4, zorder=2))
+    if len(obs_list):
+        ax.add_collection(PatchCollection([Circle((x, y), r) for x, y, r in obs_list],
+                                          color="red", alpha=0.4, zorder=2))
 
 
 class DroneSwarm2D(gym.Env):
@@ -63,11 +64,8 @@ class DroneSwarm2D(gym.Env):
     area already searched (cells whose centre has been within sensing range of a drone).
     Goal: find the target, then bring every drone within success_radius of it while staying together
     (within cohesion_radius of the swarm centroid) and clear of obstacles, walls and each other.
-    Drone frame: axes rotated so +x points at the current goal. Until the target is found the goal is the search
-    waypoint: all drones share one frame, pointing from the swarm centroid to the waypoint and updated every step
-    (world axes instead if waypoint_frame is false). Once the target is found each drone has its own frame, pointing
-    from that drone to the target and fixed at that moment.
-    Observed vectors and actions use it, so one learned behaviour covers every direction.
+    Drone frame: world axes during search. At detection each drone fixes its own +x axis toward the target.
+    Observed vectors and actions use that frame.
     Observation = (n, obs_dim): one row per drone, the same layout for every drone:
       vel/max_speed (2) | (target - pos)/world_size, zeros until found (2) |
         relative position of every other drone, nearest first, clipped +-3 world units then divided by 3 (2*(n-1)) |
@@ -75,7 +73,7 @@ class DroneSwarm2D(gym.Env):
         rays (num_rays; 1.0 = nothing within vision_range), pointing along the drone's velocity direction |
         distance to the wall along +x, -x, +y, -y of the frame, divided by vision_range (4) |
         target_found flag (1) | pos/world_size*2-1, zeros once found (2) |
-        searched map, grid x grid cells of explore_cell, row-major, 1 = searched, zeros once found.
+        searched map, optionally pooled into searched fractions, flattened in [x, y] order, zeros once found.
     The policy is memoryless: obstacles seen earlier are forgotten unless they are currently in the rays.
     """
 
@@ -99,11 +97,11 @@ class DroneSwarm2D(gym.Env):
         grid = int(np.ceil(self.cfg.world_size / self.cfg.explore_cell))
         axis = (np.arange(grid) + 0.5) * self.cfg.explore_cell
         gx, gy = np.meshgrid(axis, axis, indexing="ij")
-        self.cell_centers = np.stack([gx.ravel(), gy.ravel()], axis=1).astype(np.float32)
+        self.grid_centers = np.stack([gx, gy], axis=-1).astype(np.float32)
+        self.cell_centers = self.grid_centers.reshape(-1, 2)
 
         # Cells that can contain the target. A random target lies in [edge_margin, world_size - edge_margin]^2, so a cell
-        # outside that square holds nothing to find. Such cells start as searched: they give no exploration reward and are
-        # never a waypoint, so nothing pulls the swarm into the strip along the walls.
+        # outside that square holds nothing to find. Such cells start as searched and give no exploration reward.
         self.searchable = np.ones(len(self.cell_centers), dtype=bool)
         if self.cfg.skip_targetless_cells and self.cfg.random_target:
             half = self.cfg.explore_cell / 2
@@ -112,7 +110,9 @@ class DroneSwarm2D(gym.Env):
 
         self.map_width = self.cfg.map_bins or grid
         self.pool_width = grid // self.map_width
-        obs_dim = 15 + 2 * (self.n - 1) + self.cfg.num_rays + self.map_width ** 2
+        obs_dim = 13 + 2 * (self.n - 1) + self.cfg.num_rays + self.map_width ** 2
+        ray_start = 6 + 2 * (self.n - 1)  # velocity, target, neighbours, heading
+        self.ray_slice = slice(ray_start, ray_start + self.cfg.num_rays)
         self.action_space = spaces.Box(-1.0, 1.0, shape=(self.n, 2), dtype=np.float32)
         self.observation_space = spaces.Box(-np.inf, np.inf, shape=(self.n, obs_dim), dtype=np.float32)
         self.frame_angle = np.zeros(self.n, dtype=np.float32)
@@ -132,7 +132,8 @@ class DroneSwarm2D(gym.Env):
             safe = np.where(np.abs(da) > 1e-6, da, 1.0)
             wall = np.where(da > 1e-6, c.world_size - c.drone_radius, c.drone_radius)
             t = np.where(np.abs(da) > 1e-6, (wall - pa) / safe, np.inf)
-            min_t = np.where((t > 0.0) & (t < min_t), t, min_t)
+            # At/through a wall an outward-facing ray has no remaining clearance.
+            min_t = np.minimum(min_t, np.maximum(t, 0.0))
 
         def circle_hits(centers, combined_r, exclude_self=False):
             f = pos[:, None, :] - centers[None, :, :]  # (n, M, 2)
@@ -140,14 +141,21 @@ class DroneSwarm2D(gym.Env):
             c_val = (f * f).sum(-1) - combined_r * combined_r  # (n, M)
             disc = b * b - 4.0 * c_val[:, None, :]
             t = (-b - np.sqrt(np.maximum(disc, 0.0))) / 2.0
-            valid = (disc >= 0.0) & (t > 0.0)
+            touching = c_val[:, None, :] <= 0.0
+            valid = touching | ((disc >= 0.0) & (t >= 0.0))
+            t = np.where(touching, 0.0, t)
             if exclude_self:
                 valid &= ~np.eye(self.n, dtype=bool)[:, None, :]
             return np.where(valid, t, np.inf).min(axis=2)
 
         if len(self.obstacles):
-            obs = self.obstacles.astype(np.float64)
-            min_t = np.minimum(min_t, circle_hits(obs[:, :2], obs[None, :, 2] + c.drone_radius))
+            # Only intersect rays with circles within reach of the swarm's bounding box.
+            reach = self.obstacles[:, 2:3] + c.drone_radius + c.vision_range
+            centers = self.obstacles[:, :2]
+            nearby = ((centers >= pos.min(axis=0) - reach) & (centers <= pos.max(axis=0) + reach)).all(axis=1)
+            obs = self.obstacles[nearby].astype(np.float64)
+            if len(obs):
+                min_t = np.minimum(min_t, circle_hits(obs[:, :2], obs[None, :, 2] + c.drone_radius))
         if c.rays_see_drones:
             min_t = np.minimum(min_t, circle_hits(pos, 2.0 * c.drone_radius, exclude_self=True))
 
@@ -204,57 +212,25 @@ class DroneSwarm2D(gym.Env):
     def _update_search(self):
         # Returns per drone the number of cells it searched for the first time (shared if several drones are first); may flip target_found.
         c = self.cfg
-        d = np.linalg.norm(self.positions[:, None, :] - self.cell_centers[None, :, :], axis=2)
         # Shrunk by half a cell diagonal: a fully searched map then implies the target was detected.
         cell_reach = c.target_sense_range - c.explore_cell * np.sqrt(2) / 2
+        # Only cells in the swarm's sensor footprint can change; avoid testing the entire arena each step.
+        width = self.grid_centers.shape[0]
+        lo = np.floor((self.positions.min(axis=0) - cell_reach) / c.explore_cell).astype(int).clip(0, width)
+        hi = (np.floor((self.positions.max(axis=0) + cell_reach) / c.explore_cell).astype(int) + 1).clip(0, width)
+        region = np.s_[lo[0]:hi[0], lo[1]:hi[1]]
+        centers = self.grid_centers[region].reshape(-1, 2)
+        searched = self.searched.reshape(width, width)[region]
+        d = np.linalg.norm(self.positions[:, None, :] - centers, axis=2)
         seen = d <= cell_reach
-        fresh = seen & ~self.searched[None, :]
+        fresh = seen & ~searched.ravel()
         newly = (fresh / np.maximum(fresh.sum(axis=0, keepdims=True), 1)).sum(axis=1)
-        self.searched |= seen.any(axis=0)
-        if not self.target_found and np.linalg.norm(self.positions - self.target, axis=1).min() <= c.target_sense_range:
+        searched |= seen.any(axis=0).reshape(searched.shape)
+        if not self.target_found and (c.target_known_at_reset or np.linalg.norm(self.positions - self.target, axis=1).min() <= c.target_sense_range):
             self.target_found = True
             to = self.target - self.positions
             self.frame_angle = np.arctan2(to[:, 1], to[:, 0]).astype(np.float32)
         return newly
-
-    def _refresh_search_goal(self):
-        """Keep the current waypoint until its cell is searched, and keep the search frame pointed at it."""
-        if self.target_found:
-            self.search_goal_idx = None
-            return
-
-        centroid = self.positions.mean(axis=0)
-
-        # Keep the active waypoint while its cell remains unsearched.
-        if (
-            self.search_goal_idx is None
-            or self.searched[self.search_goal_idx]
-        ):
-            unsearched = np.flatnonzero(~self.searched)
-
-            if len(unsearched) == 0:
-                self.search_goal_idx = None
-                return
-
-            distances = np.linalg.norm(
-                self.cell_centers[unsearched] - centroid,
-                axis=1
-            )
-
-            self.search_goal_idx = int(
-                unsearched[np.argmin(distances)]
-            )
-
-        if self.cfg.waypoint_frame:
-            # Point the frame from the swarm centroid at the waypoint. Flying there is then "accelerate along +x" in every
-            # state, as it is for the target after detection, so the policy need not read a direction from the observation.
-            # All drones share this one frame: the same action moves the swarm as a body and keeps its shape. (One frame
-            # per drone would make "+x" converge on every waypoint and squeeze the formation each time.)
-            # The frame follows the waypoint every step. A frame fixed when the waypoint is chosen keeps pointing along the
-            # old line after the swarm passes the waypoint without searching it, and "+x" then leads into the wall.
-            to = self.cell_centers[self.search_goal_idx] - centroid
-            if np.linalg.norm(to) > 1e-6:
-                self.frame_angle = np.full(self.n, np.arctan2(to[1], to[0]), dtype=np.float32)
 
     def _rot(self):
         # (n, 2, 2): per-drone rotation from its own frame to world axes.
@@ -288,17 +264,6 @@ class DroneSwarm2D(gym.Env):
             to_target = self.to_frame((self.target - self.positions) / c.world_size)
         else:
             to_target = np.zeros((n, 2), dtype=np.float32)
-        
-        if self.target_found or self.search_goal_idx is None:
-            search_goal_vector = np.zeros(
-                (n, 2), dtype=np.float32
-            )
-        else:
-            search_goal = self.cell_centers[self.search_goal_idx]
-
-            search_goal_vector = self.to_frame(
-                (search_goal - self.positions) / c.world_size
-            )
 
         diff = self.positions[None, :, :] - self.positions[:, None, :]  # [i, j] = pos_j - pos_i
         dist = np.linalg.norm(diff, axis=2)
@@ -322,7 +287,6 @@ class DroneSwarm2D(gym.Env):
             [
                 self.to_frame(self.velocities / c.max_speed),
                 to_target,
-                search_goal_vector,
                 rel,
                 np.stack([np.cos(heading), np.sin(heading)], axis=1),
                 self._raycast(),
@@ -340,7 +304,8 @@ class DroneSwarm2D(gym.Env):
         if not c.random_obstacles:
             return np.asarray(c.obstacles, dtype=np.float32).reshape(-1, 3)
 
-        count = int(self.np_random.integers(c.min_obstacles, c.max_obstacles + 1))
+        low, high = c.obstacle_count_range
+        count = int(self.np_random.integers(low, high + 1))
         generated = []
         for _ in range(count):
             for _ in range(200):
@@ -357,6 +322,8 @@ class DroneSwarm2D(gym.Env):
 
                 generated.append([pos[0], pos[1], radius])
                 break
+            else:
+                raise RuntimeError("Cannot place requested obstacles clear of drones and target; check arena size and margins")
 
         if not generated:
             return np.zeros((0, 3), dtype=np.float32)
@@ -396,10 +363,7 @@ class DroneSwarm2D(gym.Env):
         self.target_found = False
         self.frame_angle = np.zeros(self.n, dtype=np.float32)
 
-        self.search_goal_idx = None
-
         self._update_search()
-        self._refresh_search_goal()
         if self.target_found:
             # Rays follow the heading, so point it at the known target instead of a random direction.
             to_target = self.target - self.positions
@@ -439,16 +403,6 @@ class DroneSwarm2D(gym.Env):
         actions = shared_action + c.action_residual_scale * (actions - shared_action)
 
         old_dist = np.linalg.norm(self.positions - self.target, axis=1)
-        # Store the active waypoint and each drone's distance to it before moving.
-        old_search_goal = None
-        old_search_goal_distance = None
-
-        if not self.target_found and self.search_goal_idx is not None:
-            old_search_goal = self.cell_centers[self.search_goal_idx].copy()
-
-            old_search_goal_distance = np.linalg.norm(
-                self.positions - old_search_goal, axis=1
-            )
 
         self.velocities += actions * c.max_accel * c.dt
         speeds = np.linalg.norm(self.velocities, axis=1, keepdims=True)
@@ -463,18 +417,6 @@ class DroneSwarm2D(gym.Env):
 
         was_found = self.target_found
         newly_searched = self._update_search()
-        # Reward each drone for its own movement towards the active search waypoint, exactly as progress does for the
-        # target after detection. Measured against the waypoint held before the move, so a waypoint change costs nothing.
-        search_waypoint_progress = np.zeros(self.n)
-
-        if not was_found and old_search_goal is not None:
-            new_distance = np.linalg.norm(
-                self.positions - old_search_goal, axis=1
-            )
-
-            search_waypoint_progress = (
-                old_search_goal_distance - new_distance
-            )
         just_found = not was_found and self.target_found
         target_dist, pair, nearest, obs_clear, wall_clear = self._geometry()
         # Mean per-drone progress only; there is no worst-drone blend.
@@ -521,8 +463,6 @@ class DroneSwarm2D(gym.Env):
         terms["step"] = np.full(self.n, -w.step_penalty)
         if not was_found:
             terms["exploration"] = w.explore_weight * newly_searched
-
-            terms["search_waypoint"] = w.search_waypoint_weight * search_waypoint_progress
         if just_found:
             terms["target_found"] = np.full(
             self.n,
@@ -547,7 +487,6 @@ class DroneSwarm2D(gym.Env):
             )
         if success:
             terms["success"] = np.full(self.n, w.success_bonus)  # all drones are at the target, so all share the bonus
-        self._refresh_search_goal()
         drone_rewards = np.sum(list(terms.values()), axis=0)
         reward = float(drone_rewards.mean())
 

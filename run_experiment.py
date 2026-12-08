@@ -112,8 +112,8 @@ def main():
 
 def run_config(cfg, root=Path("runs")):
     from diagnostics import (
-        diagnose, greedy_policy, learned_policy, plot_reward_breakdown, plot_trajectories, plot_training,
-        random_policy, run_episodes, save_gif, strip_traj, summarize, write_report,
+        diagnose, learned_policy, plot_reward_breakdown, plot_trajectories, plot_training,
+        random_policy, run_episodes, save_gif, straight_policy, strip_traj, summarize, write_report,
     )
     from training import train
 
@@ -153,7 +153,7 @@ def run_config(cfg, root=Path("runs")):
         seed0 = run.eval_seed if run.eval_seed >= 0 else run.seed + 1000
         policies = {
             "Random": random_policy,
-            "Greedy": greedy_policy,
+            "Straight": straight_policy,
             algorithm: learned_policy(model),
         }
         results = {name: run_episodes(cfg, factory, run.eval_episodes, seed0, trajectories=run.plots or run.gif) for name, factory in policies.items()}
@@ -161,7 +161,7 @@ def run_config(cfg, root=Path("runs")):
         metrics_file = f"episode_metrics_{algorithm.lower()}.csv"
         save_csv(run_dir / metrics_file, strip_traj(results[algorithm]))
         save_csv(run_dir / "episode_metrics_baselines.csv",
-                 [{"policy": n, **r} for n in ("Random", "Greedy") for r in strip_traj(results[n])])
+                 [{"policy": n, **r} for n in ("Random", "Straight") for r in strip_traj(results[n])])
 
         scenarios = {}
         scenario_rows = []

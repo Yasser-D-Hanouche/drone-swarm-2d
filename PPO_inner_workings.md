@@ -1,5 +1,7 @@
 # PPO inner workings
 
+**Historical benchmark:** the architecture counts, timings and 126-value observations below describe the previous 10 m waypoint-guided task. The current default is 100 m with 124 inputs per drone and no waypoint direction; see [README.md](README.md) for the current design.
+
 How PPO training works in this project: what the network is, how reward turns into learning, where the training time goes, why a GPU does not help, and how runs could be shortened. Numbers refer to the Stage 4 setup: 3 drones, 2M environment steps, CPU batch job with 17 cores (16 environments × 128 steps per update). For the design, see [README.md](README.md); for experiment history, see [LOG.md](LOG.md).
 
 ## 1. The loop in one paragraph
