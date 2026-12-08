@@ -16,45 +16,44 @@ In the evaluation GIF, the left panel is the **spectator's map**, not the policy
 
 The `stage5` study trains three independent shared PPO models from scratch (seeds **42, 43, 44**, **3,000,000 requested environment steps each**). Each gets the same 50 held-out layouts for final evaluation. The 100 × 100 m world has **300–500 randomly placed obstacle circles per layout**: Stage 5 scales the old 3–5 count per 10 × 10 m by arena **area**, not side length. It keeps the physical radii, speed and sensing range fixed. Earlier stages and the fixed-count comparison studies are unchanged. No waypoint or pretrained checkpoint is needed.
 
-**Local Windows / PowerShell.** Start in the directory containing [study.py](study.py). Use a project virtual environment; the first two commands are setup for a fresh checkout with Python 3.12 installed. If you already have this project's working `.venv`, skip them.
+**KU Leuven wICE only.** Submit from the project directory on the cluster. `sbatch` runs training on allocated compute nodes; do **not** invoke `study.py stage5 --run` on the login node. Confirm the account in [cluster/train_cpu.slurm](cluster/train_cpu.slurm) matches your allocation, or pass `--account=YOUR_ACCOUNT` before the script name.
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m unittest -v test_experiments
-.\.venv\Scripts\python.exe study.py stage5 --preview
-
-# Full batch: runs all three seeds sequentially and builds the comparison report.
-.\.venv\Scripts\python.exe study.py stage5 --run
-# Rebuild the comparison later without training:
-.\.venv\Scripts\python.exe study.py stage5 --report
-```
-
-**Optional preflight before spending compute.** This exercises training, evaluation, plots and the sensor replay on the real dense map. It writes to a separate output directory and is not a performance result.
-
-```powershell
-.\.venv\Scripts\python.exe study.py stage5 --run --index 0 --output runs\preflight --set run.timesteps=128 ppo.n_envs=1 ppo.n_steps=32 ppo.batch_size=32 ppo.n_epochs=1 run.eval_episodes=2 run.eval_freq=0 env.max_steps=80
-```
-
-**Linux / KU Leuven wICE (Slurm).** From the project root on wICE, use the CPU environment. On a fresh checkout, create it once. These bash commands submit one job per seed, with at most two running concurrently. Confirm the account in [cluster/train_cpu.slurm](cluster/train_cpu.slurm) belongs to your allocation, or pass `--account=YOUR_ACCOUNT` before the script name. Check the partition and wall time before submitting. Use a Linux checkout so the batch script has Unix line endings.
+**First-time setup only.** Skip this block if the cluster already has a working project `.venv`.
 
 ```bash
 module load Python/3.13.5-GCCcore-14.3.0
 if [ ! -x .venv/bin/python ]; then python -m venv .venv; fi
 source .venv/bin/activate
-# On first setup only:
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 python -m pip install -r requirements.txt
-python -m unittest -v test_experiments
+```
+
+**Submit the full batch.** One array task trains each seed. The `%2` cap allows two to run concurrently.
+
+```bash
 mkdir -p logs
-python study.py stage5 --preview
 sbatch --cpus-per-task=5 --time=04:00:00 --array=0-2%2 cluster/train_cpu.slurm --study stage5
 squeue -M wice -u "$USER"
-# After all three jobs finish (with the project venv active):
+```
+
+**Optional preflight instead of the full batch.** This short Slurm job exercises training, evaluation and replay on the dense map without mixing its outputs with full runs.
+
+```bash
+mkdir -p logs
+sbatch --cpus-per-task=2 --time=00:20:00 cluster/train_cpu.slurm --study stage5 \
+  --index 0 --output runs/preflight --set run.timesteps=128 ppo.n_envs=1 ppo.n_steps=32 \
+  ppo.batch_size=32 ppo.n_epochs=1 run.eval_episodes=2 run.eval_freq=0 env.max_steps=80
+```
+
+**After all three full jobs finish**, build the comparison on wICE (no training):
+
+```bash
+module load Python/3.13.5-GCCcore-14.3.0
+source .venv/bin/activate
 python study.py stage5 --report
 ```
 
-On Linux **without Slurm**, use a local `python -m venv .venv`, activate it, install the same requirements, then run `python study.py stage5 --run`. Allow one learner core plus four environment workers for the full preset. Re-running skips completed jobs with matching source and config; an interrupted seed starts from scratch. No earlier stage is a prerequisite.
+Resubmitting the array skips completed seeds with matching source and config; an interrupted seed starts from scratch. No earlier stage is a prerequisite.
 
 **What to show the evaluators.** Open `runs/studies/stage5/comparison.md` first: compare **goal found**, **all drones succeeded**, **collision** and **timeout** across the three training seeds and the Random and Straight baselines. Then show `episode_first.gif` in a seed's run folder alongside `report.md` and `trajectories.png`. A failed replay is useful too: use the sensor panel to distinguish an obstacle the policy could see from one outside its view. The 2,000-step limit allows a diagonal crossing, not an exhaustive sweep. Report measured results; a successful animation alone is not evidence that the policy usually succeeds.
 
