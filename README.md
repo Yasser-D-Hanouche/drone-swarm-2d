@@ -16,15 +16,29 @@ In the evaluation GIF, the left panel is the **spectator's map**, not the policy
 
 **Follow-up after the first cluster batch:** 142 of the 150 learned-policy evaluations ended on an obstacle, and only one found the goal. The `stage5-vision` batch tests 19 rays over 180° instead of seven over 120°, without changing range, rewards, obstacle density, held-out layouts or the three-seed budget. Its per-run reports count whether the drone saw the impacted obstacle on the step before impact. That is not proof it had enough time to stop.
 
-From the project directory on **wICE**:
+On the **wICE login node**, update the checkout and submit the two jobs:
 
 ```bash
-# Best held-out episode from the existing stage5 batch (no training).
+cd /data/leuven/394/vsc39468/drone-swarm
+git fetch origin
+git switch extended
+git pull --ff-only origin extended
 mkdir -p logs
+
+# Best held-out episode from the existing stage5 batch (no training).
 sbatch --cpus-per-task=1 --time=00:30:00 cluster/train_cpu.slurm --best-replay stage5
 
 # Three new training seeds plus an automatic, dependent best-GIF/report job.
 bash cluster/submit_stage5_vision.sh
+squeue -M wice -u "$USER" --array
+```
+
+After the jobs finish, check both GIFs and read the new batch results:
+
+```bash
+ls -lh runs/studies/{stage5,stage5-vision}/episode_best.gif
+cat runs/studies/stage5-vision/best_episode.json
+cat runs/studies/stage5-vision/comparison.md
 ```
 
 Look in `runs/studies/<study>/` for `episode_best.gif`, `best_episode.json` and `comparison.md`. The renderer ranks all logged learner evaluations (not the baselines) from the completed batch: prefer success, then discovery. Among successes prefer fewer steps; among discoveries without success prefer the nearest worst drone; otherwise prefer greater search coverage. Ties use return, then layout and training seed. The winner's saved model must reproduce its logged outcome, length and return before the GIF is published. If no episode succeeded, the GIF is explicitly labelled with the actual outcome. Render only your own trusted model files.
