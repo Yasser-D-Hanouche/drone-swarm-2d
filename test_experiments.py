@@ -9,6 +9,25 @@ from study import expand, matching_results
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_best_replay_prefers_mission_outcome_over_shaped_return(self):
+        from best_replay import rank
+        crash = dict(outcome="obstacle", target_found="False", searched_fraction=".02", steps="90", reward="999", seed="12")
+        approach = dict(crash, target_found="True", final_worst_dist="1.2", reward="0")
+        win = dict(approach, outcome="success", steps="80", reward="-1")
+        fast = dict(win, steps="70", reward="-2")
+        self.assertEqual(sorted([win, crash, fast, approach], key=rank), [crash, approach, win, fast])
+
+    def test_final_warning_requires_that_specific_obstacle_to_be_visible(self):
+        from types import SimpleNamespace
+        import numpy as np
+        from diagnostics import _impact_was_visible
+        env = SimpleNamespace(positions=np.array([[1.1, 0.]]), obstacles=np.array([[1.4, 0., .3]]),
+                              cfg=SimpleNamespace(drone_radius=.1, vision_range=2.), ray_offsets=np.array([0.]))
+        prev, heading = np.array([[.9, 0.]]), np.array([0.])
+        self.assertTrue(_impact_was_visible(env, prev, heading, np.array([[.05]])))
+        self.assertFalse(_impact_was_visible(env, prev, heading, np.array([[.01]])))  # nearer occluder
+        self.assertFalse(_impact_was_visible(env, prev, heading + np.pi, np.ones((1, 1))))
+
     def test_scenarios_are_separate_and_single_seed_has_no_error_bar(self):
         summary = {"success_rate": 1., "collision_rate": 0., "outcome_rates": {"timeout": 0.}, "mean_reward": 12., "mean_final_dist": .2}
         result = {"seed": 42, "algorithm": "A2C", "overrides": {}, "summaries": {"A2C": summary},

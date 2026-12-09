@@ -52,7 +52,7 @@ def matching_results(root, jobs, digest):
     matches = {}
     for path in sorted(root.glob("*/metadata.json")):
         metadata = json.loads(path.read_text(encoding="utf-8"))
-        if metadata.get("status") != "completed" or metadata.get("source_digest") != digest:
+        if metadata.get("status") != "completed" or (digest is not None and metadata.get("source_digest") != digest):
             continue
         directory = path.parent
         if not (directory / "results.json").is_file():

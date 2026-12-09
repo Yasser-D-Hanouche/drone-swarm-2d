@@ -9,6 +9,11 @@
       "run.timesteps": 3000000, "run.gif": true, "run.plots": true, "run.eval_freq": 100000,
       "env.world_size": 100, "run.hypothesis": "Can a shared policy discover the goal and finish safely using local obstacle sensing on a dense 100 m map?"
     }},
+    "stage5-vision": {"stage": "5_full", "settings": {
+      "run.timesteps": 3000000, "run.gif": true, "run.plots": true, "run.eval_freq": 100000,
+      "env.world_size": 100, "env.vision_angle": 180, "env.num_rays": 19,
+      "run.hypothesis": "Does a wider, more densely sampled forward view reduce obstacle crashes before discovery? Keep range, rewards, layouts and budget fixed."
+    }},
     "algorithms": {"grid": {"run.algorithm": ["PPO", "A2C", "SAC"]}},
     "ablations": {"variants": {
       "reference": {},

@@ -14,6 +14,21 @@ In the evaluation GIF, the left panel is the **spectator's map**, not the policy
 
 ## Run a complete Stage 5 batch
 
+**Follow-up after the first cluster batch:** 142 of the 150 learned-policy evaluations ended on an obstacle, and only one found the goal. The `stage5-vision` batch tests 19 rays over 180° instead of seven over 120°, without changing range, rewards, obstacle density, held-out layouts or the three-seed budget. Its per-run reports count whether the drone saw the impacted obstacle on the step before impact. That is not proof it had enough time to stop.
+
+From the project directory on **wICE**:
+
+```bash
+# Best held-out episode from the existing stage5 batch (no training).
+mkdir -p logs
+sbatch --cpus-per-task=1 --time=00:30:00 cluster/train_cpu.slurm --best-replay stage5
+
+# Three new training seeds plus an automatic, dependent best-GIF/report job.
+bash cluster/submit_stage5_vision.sh
+```
+
+Look in `runs/studies/<study>/` for `episode_best.gif`, `best_episode.json` and `comparison.md`. The renderer ranks all logged learner evaluations (not the baselines) from the completed batch: prefer success, then discovery. Among successes prefer fewer steps; among discoveries without success prefer the nearest worst drone; otherwise prefer greater search coverage. Ties use return, then layout and training seed. The winner's saved model must reproduce its logged outcome, length and return before the GIF is published. If no episode succeeded, the GIF is explicitly labelled with the actual outcome. Render only your own trusted model files.
+
 The `stage5` study trains three independent shared PPO models from scratch (seeds **42, 43, 44**, **3,000,000 requested environment steps each**). Each gets the same 50 held-out layouts for final evaluation. The 100 × 100 m world has **300–500 randomly placed obstacle circles per layout**: Stage 5 scales the old 3–5 count per 10 × 10 m by arena **area**, not side length. It keeps the physical radii, speed and sensing range fixed. Earlier stages and the fixed-count comparison studies are unchanged. No waypoint or pretrained checkpoint is needed.
 
 **KU Leuven wICE only.** Submit from the project directory on the cluster. `sbatch` runs training on allocated compute nodes; do **not** invoke `study.py stage5 --run` on the login node. Confirm the account in [cluster/train_cpu.slurm](cluster/train_cpu.slurm) matches your allocation, or pass `--account=YOUR_ACCOUNT` before the script name.

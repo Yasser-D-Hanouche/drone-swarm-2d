@@ -30,6 +30,11 @@ source .venv/bin/activate
 export XDG_CACHE_HOME="$VSC_SCRATCH/.cache" MPLCONFIGDIR="$VSC_SCRATCH/.cache/matplotlib"
 mkdir -p "$MPLCONFIGDIR"
 
+if [[ ${1:-} == --best-replay ]]; then
+    shift
+    exec python -u best_replay.py "$@"
+fi
+
 if [[ ${1:-} == --study ]]; then
 	shift
 	index_args=()

@@ -49,6 +49,22 @@ def learned_policy(model):
 ppo_policy = learned_policy
 
 
+def _impact_was_visible(env, prev, headings, observed_rays):
+    """Was the obstacle with deepest contact a first return for that drone before the final action?"""
+    radii = env.obstacles[:, 2] + env.cfg.drone_radius
+    clearances = np.linalg.norm(env.positions[:, None] - env.obstacles[:, :2], axis=2) - radii
+    drone, obstacle = np.unravel_index(clearances.argmin(), clearances.shape)
+    angles = float(headings[drone]) + env.ray_offsets.astype(np.float64)
+    directions = np.stack((np.cos(angles), np.sin(angles)), axis=1)
+    offset = env.obstacles[obstacle, :2].astype(np.float64) - prev[drone]
+    along = directions @ offset
+    disc = along ** 2 - (offset @ offset - float(radii[obstacle]) ** 2)
+    entry = along - np.sqrt(np.maximum(disc, 0))
+    measured = observed_rays[drone] * env.cfg.vision_range
+    return bool(np.any((disc >= 0) & (entry >= 0) & (measured < env.cfg.vision_range)
+                       & np.isclose(entry, measured, atol=1e-5, rtol=1e-5)))
+
+
 def rollout(env, policy, seed, trajectories=True):
     obs, _ = env.reset(seed=seed)
     traj = [env.positions.copy()] if trajectories else None
@@ -63,6 +79,8 @@ def rollout(env, policy, seed, trajectories=True):
 
     while True:
         prev = env.positions.copy()
+        headings = env.headings.copy()
+        rays = obs[:, env.ray_slice]
         obs, _, terminated, truncated, info = env.step(policy(obs))
         if trajectories:
             traj.append(env.positions.copy())
@@ -100,6 +118,7 @@ def rollout(env, policy, seed, trajectories=True):
         "mean_formation_error": float(np.mean(formation_errors)),
         "collision_x": cx,
         "collision_y": cy,
+        "impact_visible_before_action": _impact_was_visible(env, prev, headings, rays) if info["termination"] == "obstacle" else None,
     }
     row.update({f"r_{k}": v for k, v in terms.items()})
     if trajectories:
@@ -148,6 +167,7 @@ def summarize(rows):
         "mean_searched_fraction": mean("searched_fraction"),
         "outcome_counts": {o: len(v) for o, v in by_outcome.items()},
         "outcome_rates": {o: len(v) / n for o, v in by_outcome.items()},
+        "visible_impacts": sum(r["impact_visible_before_action"] for r in by_outcome["obstacle"]),
         # Crashes split by phase: "search" = target not yet found, "approach" = after detection.
         "crash_phase_counts": {
             o: {"search": sum(not r["target_found"] for r in by_outcome[o]), "approach": sum(r["target_found"] for r in by_outcome[o])}
@@ -331,11 +351,13 @@ def record_episode(cfg: Config, policy_factory, seed):
             "target": env.target.copy(), "ray_degrees": np.rad2deg(env.ray_offsets), "outcome": info["termination"]}
 
 
-def save_gif(cfg: Config, row, path, title, policy_factory, fps=15, stride=2, hold=12):
+def save_gif(cfg: Config, row, path, title, policy_factory, fps=15, stride=2, hold=12, strict=False):
     """Animate one evaluated episode: drones at true size, their rays, the searched map and the target."""
     ep = record_episode(cfg, policy_factory, row["seed"])
     traj = np.stack([f["pos"] for f in ep["frames"]])
-    if traj.shape != row["traj"].shape or not np.allclose(traj, row["traj"], atol=1e-5):
+    if traj.shape != row["traj"].shape or not np.allclose(traj, row["traj"], atol=1e-5) or ep["outcome"] != row["outcome"]:
+        if strict:
+            raise RuntimeError(f"GIF replay diverged for seed {row['seed']}")
         print(f"Warning: replay of seed {row['seed']} differs from the evaluated episode; the GIF shows the replay.")
     c = cfg.env
     # Pillow buffers all rendered frames. Sample long episodes rather than buffering thousands of images.
@@ -559,6 +581,10 @@ def write_report(path, cfg: Config, overrides: dict, summaries: dict, diagnosis:
         lines.append(f"| {name} | " + " | ".join(f"{phase[o]['search']} / {phase[o]['approach']}" for o in crashes) + " |")
 
     ppo = summaries[cfg.run.algorithm]
+    hits = ppo["outcome_counts"]["obstacle"]
+    if hits:
+        lines += ["", f"Of {hits} obstacle crashes, the impacted obstacle was a first ray hit for the colliding drone "
+                  f"before its final action in {ppo['visible_impacts']}. This measures visibility, not whether there was time to stop."]
     lines += ["", f"## {cfg.run.algorithm} return by outcome (mean summed reward terms)", "",
               "| Outcome | Return | " + " | ".join(REWARD_TERMS) + " |", "|---|---|" + "---|" * len(REWARD_TERMS)]
     for o, terms in ppo["terms_by_outcome"].items():
